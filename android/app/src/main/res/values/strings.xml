@@ -1,0 +1,7 @@
+<?xml version='1.0' encoding='utf-8'?>
+<resources>
+    <string name="app_name">nemo</string>
+    <string name="title_activity_main">nemo</string>
+    <string name="package_name">com.nemo.app</string>
+    <string name="custom_url_scheme">com.nemo.app</string>
+</resources>

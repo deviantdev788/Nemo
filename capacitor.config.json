@@ -1,0 +1,10 @@
+{
+  "appId": "com.nemo.app",
+  "appName": "nemo",
+  "webDir": "dist",
+  "plugins": {
+    "Media": {
+      "androidGalleryMode": true
+    }
+  }
+}
