@@ -12,7 +12,9 @@
   "dependencies": {
     "@capacitor-community/media": "^9.1.0",
     "@capacitor/android": "^8.5.2",
+    "@capacitor/app": "^8.1.2",
     "@capacitor/core": "^8.5.2",
+    "@capacitor/screen-orientation": "^8.0.2",
     "react": "^19.2.8",
     "react-dom": "^19.2.8"
   },

@@ -1,7 +1,9 @@
+
 const DB_NAME = 'nemo'
-const DB_VERSION = 2
+const DB_VERSION = 3
 const STORE_NAME = 'media'
 const ALBUM_STORE = 'albums'
+const METADATA_STORE = 'metadata'
 
 function openDatabase() {
   return new Promise((resolve, reject) => {
@@ -23,6 +25,12 @@ function openDatabase() {
           autoIncrement: true
         })
       }
+
+      if (!db.objectStoreNames.contains(METADATA_STORE)) {
+        db.createObjectStore(METADATA_STORE, {
+          keyPath: 'id'
+        })
+      }
     }
 
     request.onsuccess = () => resolve(request.result)
@@ -30,13 +38,40 @@ function openDatabase() {
   })
 }
 
+function updateRecord(storeName, id, changes) {
+  return openDatabase().then((db) => new Promise((resolve, reject) => {
+    const transaction = db.transaction(storeName, 'readwrite')
+    const store = transaction.objectStore(storeName)
+    const request = store.get(id)
+
+    request.onsuccess = () => {
+      const item = request.result
+
+      if (!item) {
+        reject(new Error('Record not found'))
+        return
+      }
+
+      store.put({
+        ...item,
+        ...changes,
+        id
+      })
+    }
+
+    request.onerror = () => reject(request.error)
+    transaction.oncomplete = () => resolve()
+    transaction.onerror = () => reject(transaction.error)
+    transaction.onabort = () => reject(transaction.error)
+  }))
+}
+
 export async function getAllMedia() {
   const db = await openDatabase()
 
   return new Promise((resolve, reject) => {
     const transaction = db.transaction(STORE_NAME, 'readonly')
-    const store = transaction.objectStore(STORE_NAME)
-    const request = store.getAll()
+    const request = transaction.objectStore(STORE_NAME).getAll()
 
     request.onsuccess = () => resolve(request.result)
     request.onerror = () => reject(request.error)
@@ -53,7 +88,7 @@ export async function addMedia(file) {
     const request = store.add({
       name: file.name,
       type: file.type,
-      file: file,
+      file,
       favorite: false,
       albumId: null,
       createdAt: Date.now()
@@ -65,65 +100,75 @@ export async function addMedia(file) {
 }
 
 export async function updateFavorite(id, favorite) {
+  if (typeof id === 'number') {
+    return updateRecord(STORE_NAME, id, { favorite })
+  }
+
+  return updateMediaMetadata(id, { favorite })
+}
+
+export async function updateMediaName(id, name) {
+  if (typeof id === 'number') {
+    return updateRecord(STORE_NAME, id, { name })
+  }
+
+  return updateMediaMetadata(id, { name })
+}
+
+export async function getAllMediaMetadata() {
   const db = await openDatabase()
 
   return new Promise((resolve, reject) => {
-    const transaction = db.transaction(STORE_NAME, 'readwrite')
-    const store = transaction.objectStore(STORE_NAME)
-    const request = store.get(id)
+    const transaction = db.transaction(METADATA_STORE, 'readonly')
+    const request = transaction.objectStore(METADATA_STORE).getAll()
 
-    request.onsuccess = () => {
-      const item = request.result
-
-      if (!item) {
-        reject(new Error('Media not found'))
-        return
-      }
-
-      item.favorite = favorite
-      store.put(item)
-      resolve()
-    }
-
+    request.onsuccess = () => resolve(request.result)
     request.onerror = () => reject(request.error)
   })
 }
 
-export async function updateMediaAlbum(id, albumId) {
+export async function updateMediaMetadata(id, changes) {
   const db = await openDatabase()
 
   return new Promise((resolve, reject) => {
-    const transaction = db.transaction(STORE_NAME, 'readwrite')
-    const store = transaction.objectStore(STORE_NAME)
+    const transaction = db.transaction(METADATA_STORE, 'readwrite')
+    const store = transaction.objectStore(METADATA_STORE)
     const request = store.get(id)
 
     request.onsuccess = () => {
-      const item = request.result
-
-      if (!item) {
-        reject(new Error('Media not found'))
-        return
-      }
-
-      item.albumId = albumId
-      store.put(item)
-      resolve()
+      store.put({
+        ...(request.result || {}),
+        ...changes,
+        id
+      })
     }
 
     request.onerror = () => reject(request.error)
+    transaction.oncomplete = () => resolve()
+    transaction.onerror = () => reject(transaction.error)
+    transaction.onabort = () => reject(transaction.error)
   })
+}
+
+export async function updateMediaAlbum(id, albumId) {
+  return updateRecord(STORE_NAME, id, { albumId })
 }
 
 export async function deleteMedia(id) {
   const db = await openDatabase()
 
   return new Promise((resolve, reject) => {
-    const transaction = db.transaction(STORE_NAME, 'readwrite')
-    const store = transaction.objectStore(STORE_NAME)
-    const request = store.delete(id)
+    const transaction = db.transaction(
+      [STORE_NAME, METADATA_STORE],
+      'readwrite'
+    )
 
-    request.onsuccess = () => resolve()
-    request.onerror = () => reject(request.error)
+    transaction.objectStore(STORE_NAME).delete(id)
+    transaction.objectStore(METADATA_STORE).delete(id)
+
+    transaction.oncomplete = () => resolve()
+    transaction.onerror = () => reject(transaction.error)
+    transaction.onabort = () => reject(transaction.error)
   })
 }
 
@@ -132,8 +177,7 @@ export async function getAllAlbums() {
 
   return new Promise((resolve, reject) => {
     const transaction = db.transaction(ALBUM_STORE, 'readonly')
-    const store = transaction.objectStore(ALBUM_STORE)
-    const request = store.getAll()
+    const request = transaction.objectStore(ALBUM_STORE).getAll()
 
     request.onsuccess = () => resolve(request.result)
     request.onerror = () => reject(request.error)
@@ -156,29 +200,9 @@ export async function addAlbum(name) {
     request.onerror = () => reject(request.error)
   })
 }
+
 export async function updateAlbum(id, name) {
-  const db = await openDatabase()
-
-  return new Promise((resolve, reject) => {
-    const transaction = db.transaction(ALBUM_STORE, 'readwrite')
-    const store = transaction.objectStore(ALBUM_STORE)
-    const request = store.get(id)
-
-    request.onsuccess = () => {
-      const album = request.result
-
-      if (!album) {
-        reject(new Error('Album not found'))
-        return
-      }
-
-      album.name = name
-      store.put(album)
-      resolve()
-    }
-
-    request.onerror = () => reject(request.error)
-  })
+  return updateRecord(ALBUM_STORE, id, { name })
 }
 
 export async function deleteAlbum(id) {
@@ -204,10 +228,11 @@ export async function deleteAlbum(id) {
           mediaStore.put(item)
         }
       })
-
-      resolve()
     }
 
     request.onerror = () => reject(request.error)
+    transaction.oncomplete = () => resolve()
+    transaction.onerror = () => reject(transaction.error)
+    transaction.onabort = () => reject(transaction.error)
   })
 }
