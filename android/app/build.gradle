@@ -3,6 +3,7 @@ apply plugin: 'com.android.application'
 android {
     namespace = "com.nemo.app"
     compileSdk = rootProject.ext.compileSdkVersion
+    ndkVersion "27.0.12077973"
     defaultConfig {
         applicationId "com.nemo.app"
         minSdkVersion rootProject.ext.minSdkVersion
@@ -10,10 +11,14 @@ android {
         versionCode 1
         versionName "1.0"
         testInstrumentationRunner "androidx.test.runner.AndroidJUnitRunner"
+        ndk {
+            abiFilters 'arm64-v8a'
+        }
         aaptOptions {
              // Files and dirs to omit from the packaged assets dir, modified to accommodate modern web apps.
              // Default: https://android.googlesource.com/platform/frameworks/base/+/282e181b58cf72b6ca770dc7ca5f91f135444502/tools/aapt/AaptAssets.cpp#61
             ignoreAssetsPattern = '!.svn:!.git:!.ds_store:!*.scc:.*:!CVS:!thumbs.db:!picasa.ini:!*~'
+            noCompress 'tflite'
         }
     }
     buildTypes {
@@ -22,6 +27,43 @@ android {
             proguardFiles getDefaultProguardFile('proguard-android.txt'), 'proguard-rules.pro'
         }
     }
+    packaging {
+        resources {
+            excludes += [
+                '/native/lib/**',
+                '/com/sun/jna/aix-ppc/**',
+                '/com/sun/jna/aix-ppc64/**',
+                '/com/sun/jna/darwin-*/**',
+                '/com/sun/jna/win32-*/**'
+            ]
+        }
+    }
+}
+
+def ndkHostOs = System.getProperty('os.name').toLowerCase()
+def ndkHostTag = ndkHostOs.contains('windows') ? 'windows-x86_64'
+    : ndkHostOs.contains('mac') ? 'darwin-x86_64' : 'linux-x86_64'
+def libcxxShared = file(
+    "${android.ndkDirectory}/toolchains/llvm/prebuilt/${ndkHostTag}/sysroot/usr/lib/aarch64-linux-android/libc++_shared.so"
+)
+def generatedNdkJniLibs = layout.buildDirectory.dir('generated/ndkJniLibs')
+
+android.sourceSets.main.jniLibs.srcDir(generatedNdkJniLibs)
+
+def copyArm64Libcxx = tasks.register('copyArm64Libcxx', Copy) {
+    from(libcxxShared)
+    into(generatedNdkJniLibs.map { it.dir('arm64-v8a') })
+    doFirst {
+        if (!libcxxShared.isFile()) {
+            throw new GradleException(
+                "Missing ARM64 libc++_shared.so from NDK ${android.ndkVersion}: ${libcxxShared}"
+            )
+        }
+    }
+}
+
+tasks.named('preBuild').configure {
+    dependsOn(copyArm64Libcxx)
 }
 
 repositories {
@@ -34,6 +76,9 @@ dependencies {
     implementation fileTree(include: ['*.jar'], dir: 'libs')
     implementation 'androidx.documentfile:documentfile:1.0.1'
     implementation 'com.google.mlkit:text-recognition:16.0.1'
+    implementation 'com.google.ai.edge.litert:litert:2.4.1'
+    implementation 'ai.djl.huggingface:tokenizers:0.33.0'
+    implementation 'ai.djl.android:tokenizer-native:0.33.0'
     implementation "androidx.appcompat:appcompat:$androidxAppCompatVersion"
     implementation "androidx.coordinatorlayout:coordinatorlayout:$androidxCoordinatorLayoutVersion"
     implementation "androidx.core:core-splashscreen:$coreSplashScreenVersion"

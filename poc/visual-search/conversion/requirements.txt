@@ -1,0 +1,9 @@
+# Python 3.11 on Linux. Versions are pinned for the initial conversion POC.
+torch==2.10.0
+transformers==4.46.3
+tokenizers==0.20.3
+litert-torch==0.10.0
+numpy==1.26.4
+Pillow==11.1.0
+safetensors==0.5.3
+huggingface-hub==0.27.1

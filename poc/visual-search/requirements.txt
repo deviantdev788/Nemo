@@ -1,0 +1,17 @@
+# Use CPython 3.11.11 on Linux/Colab; NumPy 1.26.4 and tokenizers 0.20.3
+# are not a supported Python 3.13 combination.
+torch==2.10.0
+transformers==4.46.3
+tokenizers==0.20.3
+litert-torch==0.10.0
+litert-quantizer==0.11.0
+ai-edge-litert==2.3.0
+ai-edge-quantizer==0.10.0
+litert-converter==0.5.0
+litert-lm-builder==0.18.0
+torchao==0.17.0
+xdsl==0.28.0
+numpy==1.26.4
+Pillow==11.1.0
+safetensors==0.5.3
+huggingface-hub==0.27.1

@@ -1,0 +1,43 @@
+{
+  "image_paths": [
+    {
+      "id": "cat_1",
+      "path": "inputs/cat_1.jpg"
+    },
+    {
+      "id": "cat_2",
+      "path": "inputs/cat_2.jpg"
+    },
+    {
+      "id": "bicycle_1",
+      "path": "inputs/bicycle_1.jpg"
+    }
+  ],
+  "prompts": [
+    "a photo of a cat",
+    "a photo of a bicycle"
+  ],
+  "text_to_image_expectations": [
+    {
+      "prompt": "a photo of a cat",
+      "expected_image_id": "cat_1"
+    },
+    {
+      "prompt": "a photo of a bicycle",
+      "expected_image_id": "bicycle_1"
+    }
+  ],
+  "image_similarity_expectations": [
+    {
+      "query_image_id": "cat_1",
+      "more_similar_image_id": "cat_2",
+      "less_similar_image_id": "bicycle_1"
+    }
+  ],
+  "tokenizer_prompts": [
+    "a photo of a cat",
+    "A DOG, don't run!",
+    "café   東京",
+    "one two three four five six seven eight nine ten eleven twelve thirteen fourteen fifteen sixteen seventeen eighteen nineteen twenty twenty-one twenty-two twenty-three twenty-four twenty-five thirty thirty-one thirty-two thirty-three thirty-four thirty-five thirty-six thirty-seven thirty-eight thirty-nine forty forty-one forty-two forty-three forty-four forty-five forty-six forty-seven forty-eight forty-nine fifty fifty-one fifty-two fifty-three fifty-four fifty-five fifty-six fifty-seven fifty-eight fifty-nine sixty sixty-one sixty-two sixty-three sixty-four sixty-five sixty-six sixty-seven sixty-eight sixty-nine seventy seventy-one seventy-two seventy-three seventy-four seventy-five seventy-six seventy-seven seventy-eight seventy-nine eighty"
+  ]
+}

@@ -8,9 +8,14 @@ import android.content.pm.PackageManager;
 import android.database.Cursor;
 import android.graphics.Bitmap;
 import android.graphics.BitmapFactory;
+import android.content.res.AssetFileDescriptor;
 import android.media.MediaMetadataRetriever;
+import android.media.MediaScannerConnection;
 import android.net.Uri;
 import android.os.Build;
+import android.os.Environment;
+import android.os.ParcelFileDescriptor;
+import android.provider.DocumentsContract;
 import android.provider.MediaStore;
 import android.util.Base64;
 import android.util.Log;
@@ -75,7 +80,11 @@ import com.getcapacitor.annotation.PermissionCallback;
 public class NemoGalleryPlugin extends Plugin {
 private final ExecutorService imageFileExecutor =
     Executors.newFixedThreadPool(2);
+private final ExecutorService mediaMutationExecutor =
+    Executors.newSingleThreadExecutor(r -> new Thread(r, "nemo-media-mutation"));
+private final OcrManager ocrManager = new OcrManager();
     private static final String TAG = "NemoGallery";
+private static final long IMAGE_CACHE_MAX_AGE_MS = 30L * 24L * 60L * 60L * 1000L;
 
 private ActivityResultLauncher<IntentSenderRequest> mediaMutationLauncher;
 private ActivityResultLauncher<Intent> folderPickerLauncher;
@@ -90,6 +99,9 @@ private final List<Uri> pendingMoveCopiedUris = new ArrayList<>();
 private JSArray pendingMoveResultItems;
 private String pendingMoveTargetPath;
 private final List<String> pendingMoveOriginalPaths = new ArrayList<>();
+private final List<String> pendingMoveOriginalNames = new ArrayList<>();
+private final List<String> pendingMoveTargetNames = new ArrayList<>();
+private final List<Long> pendingMoveExpectedSizes = new ArrayList<>();
 
 @Override
 public void load() {
@@ -139,8 +151,11 @@ public void load() {
                 return;
             }
             JSObject response = new JSObject();
+            String displayPath = extractDisplayPathFromTreeUri(treeUri);
             response.put("uri", "saf:" + treeUri.toString());
+            response.put("treeUri", treeUri.toString());
             response.put("name", folder.getName() != null ? folder.getName() : "Selected folder");
+            response.put("displayPath", displayPath);
             response.put("success", true);
             response.put("persisted", true);
             call.resolve(response);
@@ -159,6 +174,9 @@ public void load() {
             JSArray moveResultItems = pendingMoveResultItems;
             String moveTargetPath = pendingMoveTargetPath;
             List<String> moveOriginalPaths = new ArrayList<>(pendingMoveOriginalPaths);
+            List<String> moveOriginalNames = new ArrayList<>(pendingMoveOriginalNames);
+            List<String> moveTargetNames = new ArrayList<>(pendingMoveTargetNames);
+            List<Long> moveExpectedSizes = new ArrayList<>(pendingMoveExpectedSizes);
 
             pendingMutationCall = null;
             pendingMutationType = null;
@@ -168,6 +186,9 @@ public void load() {
             pendingMoveResultItems = null;
             pendingMoveTargetPath = null;
             pendingMoveOriginalPaths.clear();
+            pendingMoveOriginalNames.clear();
+            pendingMoveTargetNames.clear();
+            pendingMoveExpectedSizes.clear();
 
             if (call == null) return;
 
@@ -241,72 +262,150 @@ public void load() {
                     call.resolve(response);
 
                 } else if ("move-delete".equals(type)) {
-                    // Android's createDeleteRequest has already removed the originals
-                    // after the user approved. Destination copies are the moved items.
-                    JSObject response = new JSObject();
-                    response.put("success", true);
-                    response.put("items", moveResultItems == null ? new JSArray() : moveResultItems);
-                    call.resolve(response);
-                } else if ("move-path".equals(type)) {
-                    ContentResolver resolver = getContext().getContentResolver();
-                    JSArray movedItems = new JSArray();
-                    List<Integer> changedIndexes = new ArrayList<>();
-                    try {
-                        for (int i = 0; i < uris.size(); i++) {
-                            Uri itemUri = uris.get(i);
-                            ContentValues values = new ContentValues();
-                            values.put(MediaStore.MediaColumns.RELATIVE_PATH, moveTargetPath);
-
-                            try {
-                                int updated = resolver.update(itemUri, values, null, null);
-                                if (updated <= 0) {
-                                    throw new Exception("MediaStore update returned 0 rows.");
+                    // Verify that Android's createDeleteRequest actually removed the original rows
+                    // before reporting success, and trigger MediaScanner for newly created files.
+                    mediaMutationExecutor.execute(() -> {
+                        ContentResolver resolver = getContext().getContentResolver();
+                        List<String> stillPresent = new ArrayList<>();
+                        for (Uri srcUri : uris) {
+                            try (Cursor c = resolver.query(
+                                    srcUri,
+                                    new String[]{MediaStore.MediaColumns._ID},
+                                    null, null, null)) {
+                                if (c != null && c.moveToFirst()) {
+                                    stillPresent.add(srcUri.toString());
                                 }
-                                // Record immediately so a later item failure can roll this item back.
-                                changedIndexes.add(i);
-
-                                String name = "Media";
-                                String actualPath = null;
-                                try (Cursor c = resolver.query(itemUri,
-                                        new String[]{MediaStore.MediaColumns.DISPLAY_NAME, MediaStore.MediaColumns.RELATIVE_PATH},
-                                        null, null, null)) {
-                                    if (c != null && c.moveToFirst()) {
-                                        name = c.getString(0);
-                                        actualPath = c.getString(1);
-                                    }
-                                }
-                                if (actualPath == null || !moveTargetPath.equals(actualPath)) {
-                                    throw new Exception("MediaStore path verification failed. Returned path: " + actualPath);
-                                }
-
-                                JSObject item = new JSObject();
-                                item.put("sourceUri", itemUri.toString());
-                                item.put("uri", itemUri.toString());
-                                item.put("name", name);
-                                item.put("path", moveTargetPath);
-                                movedItems.put(item);
-                            } catch (Exception itemError) {
-                                throw new Exception("Item " + (i + 1) + " (" + itemUri + ") failed moving to '"
-                                    + moveTargetPath + "': " + itemError.getMessage(), itemError);
+                            } catch (Exception ignored) {
+                                // Uri no longer exists or inaccessible -> deleted
                             }
+                        }
+                        if (!stillPresent.isEmpty()) {
+                            call.reject(
+                                "Original media remained in the source location for "
+                                    + stillPresent.size() + " item(s). Destination copies were kept; please inspect before retrying."
+                            );
+                            return;
                         }
                         JSObject response = new JSObject();
                         response.put("success", true);
-                        response.put("items", movedItems);
+                        response.put("strategy", "saf");
+                        response.put("items", moveResultItems == null ? new JSArray() : moveResultItems);
                         call.resolve(response);
-                    } catch (Exception moveError) {
-                        // Roll back already-updated rows to their original folders.
-                        for (int idx : changedIndexes) {
-                            try {
-                                ContentValues rollback = new ContentValues();
-                                rollback.put(MediaStore.MediaColumns.RELATIVE_PATH, moveOriginalPaths.get(idx));
-                                resolver.update(uris.get(idx), rollback, null, null);
-                            } catch (Exception rollbackError) {
-                                Log.e(TAG, "Move rollback failed for " + uris.get(idx) + " to original path " + moveOriginalPaths.get(idx), rollbackError);
+                    });
+                } else if ("move-path".equals(type)) {
+                    mediaMutationExecutor.execute(() -> {
+                        ContentResolver resolver = getContext().getContentResolver();
+                        JSArray movedItems = new JSArray();
+                        List<Integer> changedIndexes = new ArrayList<>();
+                        try {
+                            String normalizedTarget = normalizeRelPath(moveTargetPath);
+                            for (int i = 0; i < uris.size(); i++) {
+                                Uri itemUri = uris.get(i);
+                                String targetName = i < moveTargetNames.size() ? moveTargetNames.get(i) : "";
+                                long expectedSize = i < moveExpectedSizes.size() ? moveExpectedSizes.get(i) : -1L;
+                                ContentValues values = new ContentValues();
+                                values.put(MediaStore.MediaColumns.RELATIVE_PATH, moveTargetPath);
+                                if (!targetName.isEmpty() && i < moveOriginalNames.size()
+                                        && !targetName.equals(moveOriginalNames.get(i))) {
+                                    values.put(MediaStore.MediaColumns.DISPLAY_NAME, targetName);
+                                }
+
+                                try {
+                                    int updated = resolver.update(itemUri, values, null, null);
+                                    if (updated <= 0) {
+                                        throw new Exception("MediaStore update returned 0 rows.");
+                                    }
+                                    changedIndexes.add(i);
+
+                                    String actualName = targetName;
+                                    String actualPath = null;
+                                    long actualSize = -1L;
+                                    try (Cursor c = resolver.query(
+                                            itemUri,
+                                            new String[]{
+                                                MediaStore.MediaColumns.DISPLAY_NAME,
+                                                MediaStore.MediaColumns.RELATIVE_PATH,
+                                                MediaStore.MediaColumns.SIZE
+                                            },
+                                            null, null, null)) {
+                                        if (c != null && c.moveToFirst()) {
+                                            actualName = c.getString(0);
+                                            actualPath = c.getString(1);
+                                            if (!c.isNull(2)) {
+                                                actualSize = c.getLong(2);
+                                            }
+                                        }
+                                    }
+
+                                    if (!normalizedTarget.equals(normalizeRelPath(actualPath))) {
+                                        throw new Exception("MediaStore path verification failed. Returned path: " + actualPath);
+                                    }
+                                    if (actualSize <= 0 || (expectedSize > 0 && actualSize != expectedSize)) {
+                                        throw new Exception("MediaStore size verification failed. Expected=" + expectedSize + ", actual=" + actualSize);
+                                    }
+                                    try (AssetFileDescriptor afd = resolver.openAssetFileDescriptor(itemUri, "r")) {
+                                        if (afd == null) {
+                                            throw new Exception("Moved file could not be opened at destination.");
+                                        }
+                                    }
+
+                                    JSObject item = new JSObject();
+                                    item.put("sourceUri", itemUri.toString());
+                                    item.put("uri", itemUri.toString());
+                                    item.put("name", actualName == null ? "Media" : actualName);
+                                    item.put("path", normalizedTarget);
+                                    movedItems.put(item);
+                                } catch (Exception itemError) {
+                                    throw new Exception(
+                                        "Item " + (i + 1) + " (" + itemUri + ") failed moving to '"
+                                            + moveTargetPath + "': " + itemError.getMessage(),
+                                        itemError
+                                    );
+                                }
                             }
+
+                            JSObject response = new JSObject();
+                            response.put("success", true);
+                            response.put("strategy", "mediastore");
+                            response.put("items", movedItems);
+                            call.resolve(response);
+                        } catch (Exception moveError) {
+                            int rolledBackCount = 0;
+                            List<String> rollbackFailures = new ArrayList<>();
+                            for (int idx : changedIndexes) {
+                                String origPath = idx < moveOriginalPaths.size() ? moveOriginalPaths.get(idx) : "";
+                                String origName = idx < moveOriginalNames.size() ? moveOriginalNames.get(idx) : "";
+                                if (origPath == null || origPath.trim().isEmpty()) {
+                                    rollbackFailures.add(uris.get(idx).toString());
+                                    continue;
+                                }
+                                try {
+                                    ContentValues rollback = new ContentValues();
+                                    rollback.put(MediaStore.MediaColumns.RELATIVE_PATH, origPath);
+                                    if (origName != null && !origName.isEmpty()) {
+                                        rollback.put(MediaStore.MediaColumns.DISPLAY_NAME, origName);
+                                    }
+                                    int rows = resolver.update(uris.get(idx), rollback, null, null);
+                                    if (rows > 0) {
+                                        rolledBackCount++;
+                                    } else {
+                                        rollbackFailures.add(uris.get(idx).toString());
+                                    }
+                                } catch (Exception rollbackError) {
+                                    rollbackFailures.add(uris.get(idx).toString());
+                                    Log.e(TAG, "Move rollback failed for " + uris.get(idx), rollbackError);
+                                }
+                            }
+
+                            String rollbackNote = changedIndexes.isEmpty()
+                                ? ""
+                                : " (rolled back " + rolledBackCount + "/" + changedIndexes.size()
+                                    + (rollbackFailures.isEmpty() ? "" : "; rollback failed for " + rollbackFailures.size())
+                                    + ")";
+                            Log.e(TAG, "Move operation failed" + rollbackNote, moveError);
+                            call.reject("Media operation failed: " + moveError.getMessage() + rollbackNote, moveError);
                         }
-                        throw moveError;
-                    }
+                    });
                 }
 
             } catch (Exception error) {
@@ -372,6 +471,9 @@ private void launchMediaMutation(
         pendingMoveResultItems = null;
         pendingMoveTargetPath = null;
         pendingMoveOriginalPaths.clear();
+        pendingMoveOriginalNames.clear();
+        pendingMoveTargetNames.clear();
+        pendingMoveExpectedSizes.clear();
 
         call.reject(
             "Could not open Android media confirmation: "
@@ -631,8 +733,9 @@ public void deleteMedia(PluginCall call) {
             return;
         }
         String cleanUri = uriValue.startsWith("saf:") ? uriValue.substring(4) : uriValue;
+        String[] safParts = splitSafDestination(cleanUri);
         try {
-            Uri treeUri = Uri.parse(cleanUri);
+            Uri treeUri = Uri.parse(safParts[0]);
             boolean persistedRead = false;
             boolean persistedWrite = false;
             for (android.content.UriPermission permission : getContext().getContentResolver().getPersistedUriPermissions()) {
@@ -642,7 +745,7 @@ public void deleteMedia(PluginCall call) {
                     break;
                 }
             }
-            DocumentFile folder = DocumentFile.fromTreeUri(getContext(), treeUri);
+            DocumentFile folder = resolveSafFolder(treeUri, safParts[1]);
             boolean valid = persistedRead && persistedWrite && folder != null && folder.isDirectory() && folder.canWrite();
             JSObject response = new JSObject();
             response.put("valid", valid);
@@ -730,6 +833,480 @@ public void deleteMedia(PluginCall call) {
         }
     }
 
+    private String extractDisplayPathFromTreeUri(Uri treeUri) {
+        if (treeUri == null) return "";
+        try {
+            String docId = DocumentsContract.getTreeDocumentId(treeUri);
+            if (docId == null) return "";
+            int colon = docId.indexOf(':');
+            if (colon >= 0) {
+                String volume = docId.substring(0, colon);
+                String rel = docId.substring(colon + 1).replaceAll("^/+|/+$", "");
+                if ("primary".equalsIgnoreCase(volume)) {
+                    return rel;
+                }
+                return rel.isEmpty() ? volume : volume + "/" + rel;
+            }
+            return docId.replaceAll("^/+|/+$", "");
+        } catch (Exception ignored) {
+            return "";
+        }
+    }
+
+    private DocumentFile resolveSafFolder(Uri treeUri, String subpath) {
+        DocumentFile current = DocumentFile.fromTreeUri(getContext(), treeUri);
+        if (current == null || !current.isDirectory()) return null;
+        if (subpath == null || subpath.trim().isEmpty()) return current;
+
+        String[] parts = subpath.trim().replace("\\", "/").split("/");
+        for (String part : parts) {
+            String segment = part.trim();
+            if (segment.isEmpty() || ".".equals(segment) || "..".equals(segment)) continue;
+            DocumentFile child = current.findFile(segment);
+            if (child == null || !child.isDirectory()) return null;
+            current = child;
+        }
+        return current;
+    }
+
+    static boolean isMediaStoreImagePathAllowed(String relativePath) {
+        if (relativePath == null) return false;
+        String clean = relativePath.trim().replace("\\", "/").replaceAll("^/+|/+$", "");
+        return clean.equals("DCIM") || clean.startsWith("DCIM/")
+            || clean.equals("Pictures") || clean.startsWith("Pictures/");
+    }
+
+    static boolean isMediaStoreVideoPathAllowed(String relativePath) {
+        if (relativePath == null) return false;
+        String clean = relativePath.trim().replace("\\", "/").replaceAll("^/+|/+$", "");
+        return isMediaStoreImagePathAllowed(clean)
+            || clean.equals("Movies") || clean.startsWith("Movies/");
+    }
+
+    static boolean isAndroidProtectedPath(String relativePath) {
+        if (relativePath == null) return false;
+        String clean = relativePath.trim().replace("\\", "/").replaceAll("^/+|/+$", "");
+        return clean.equals("Android/data") || clean.startsWith("Android/data/")
+            || clean.equals("Android/obb") || clean.startsWith("Android/obb/");
+    }
+
+    @PluginMethod
+    public void listStorageFolders(PluginCall call) {
+        try {
+            ContentResolver resolver = getContext().getContentResolver();
+            java.util.Set<String> discoveredPaths = new java.util.TreeSet<>(String.CASE_INSENSITIVE_ORDER);
+
+            // 1. Collect all folder paths present in MediaStore (Images + Video)
+            if (Build.VERSION.SDK_INT >= 29) {
+                Uri[] collections = {
+                    MediaStore.Images.Media.EXTERNAL_CONTENT_URI,
+                    MediaStore.Video.Media.EXTERNAL_CONTENT_URI
+                };
+                for (Uri collection : collections) {
+                    try (Cursor cursor = resolver.query(
+                            collection,
+                            new String[]{MediaStore.MediaColumns.RELATIVE_PATH},
+                            null, null, null)) {
+                        if (cursor == null) continue;
+                        int pathIndex = cursor.getColumnIndex(MediaStore.MediaColumns.RELATIVE_PATH);
+                        if (pathIndex < 0) continue;
+                        while (cursor.moveToNext()) {
+                            String raw = cursor.getString(pathIndex);
+                            if (raw == null) continue;
+                            String clean = raw.trim().replace("\\", "/").replaceAll("^/+|/+$", "");
+                            if (!clean.isEmpty()) {
+                                discoveredPaths.add(clean);
+                            }
+                        }
+                    } catch (Exception queryErr) {
+                        Log.w(TAG, "Could not query folder paths for " + collection, queryErr);
+                    }
+                }
+            }
+
+            // 2. Discover visible top-level and 1-level-nested shared-storage directories
+            File extRoot = Environment.getExternalStorageDirectory();
+            if (extRoot != null && extRoot.exists() && extRoot.isDirectory()) {
+                File[] topEntries = extRoot.listFiles();
+                if (topEntries != null) {
+                    for (File top : topEntries) {
+                        if (!top.isDirectory() || top.isHidden() || top.getName().startsWith(".")) continue;
+                        String topName = top.getName();
+                        discoveredPaths.add(topName);
+                        if (!"Android".equals(topName)) {
+                            File[] subEntries = top.listFiles();
+                            if (subEntries != null) {
+                                for (File sub : subEntries) {
+                                    if (sub.isDirectory() && !sub.isHidden() && !sub.getName().startsWith(".")) {
+                                        discoveredPaths.add(topName + "/" + sub.getName());
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Ensure standard shared media directories appear as browsable roots
+            discoveredPaths.add("DCIM");
+            discoveredPaths.add("Pictures");
+            discoveredPaths.add("Movies");
+            discoveredPaths.add("Download");
+            discoveredPaths.add("Documents");
+
+            JSArray folders = new JSArray();
+            for (String path : discoveredPaths) {
+                int lastSlash = path.lastIndexOf('/');
+                String name = lastSlash >= 0 ? path.substring(lastSlash + 1) : path;
+                JSObject folder = new JSObject();
+                folder.put("path", path);
+                folder.put("name", name);
+                folder.put("mediaStoreImageWritable", isMediaStoreImagePathAllowed(path));
+                folder.put("mediaStoreVideoWritable", isMediaStoreVideoPathAllowed(path));
+                folder.put("androidProtected", isAndroidProtectedPath(path));
+                folders.put(folder);
+            }
+
+            // 3. List all persisted SAF folder grants
+            JSArray safFolders = new JSArray();
+            for (android.content.UriPermission permission : resolver.getPersistedUriPermissions()) {
+                if (!permission.isReadPermission() || !permission.isWritePermission()) continue;
+                Uri treeUri = permission.getUri();
+                DocumentFile doc = DocumentFile.fromTreeUri(getContext(), treeUri);
+                if (doc == null || !doc.isDirectory() || !doc.canWrite()) continue;
+
+                JSObject saf = new JSObject();
+                saf.put("uri", "saf:" + treeUri.toString());
+                saf.put("treeUri", treeUri.toString());
+                saf.put("name", doc.getName() != null ? doc.getName() : "Granted folder");
+                saf.put("displayPath", extractDisplayPathFromTreeUri(treeUri));
+                saf.put("canWrite", true);
+                safFolders.put(saf);
+            }
+
+            JSObject result = new JSObject();
+            result.put("folders", folders);
+            result.put("safFolders", safFolders);
+            call.resolve(result);
+        } catch (Exception error) {
+            Log.e(TAG, "Could not list storage folders", error);
+            call.reject("Could not list storage folders: " + error.getMessage(), error);
+        }
+    }
+
+    @PluginMethod
+    public void listSafSubfolders(PluginCall call) {
+        String uriValue = call.getString("uri");
+        String subpath = call.getString("subpath", "");
+
+        if (uriValue == null || uriValue.trim().isEmpty()) {
+            call.reject("A SAF folder URI is required.");
+            return;
+        }
+        String cleanUri = uriValue.startsWith("saf:") ? uriValue.substring(4) : uriValue;
+
+        imageFileExecutor.execute(() -> {
+            try {
+                Uri treeUri = Uri.parse(cleanUri);
+                DocumentFile folder = resolveSafFolder(treeUri, subpath);
+                if (folder == null || !folder.isDirectory()) {
+                    throw new Exception("Selected folder is no longer accessible.");
+                }
+
+                JSArray subfolders = new JSArray();
+                DocumentFile[] children = folder.listFiles();
+                if (children != null) {
+                    java.util.Arrays.sort(children, (a, b) -> {
+                        String nameA = a.getName() == null ? "" : a.getName();
+                        String nameB = b.getName() == null ? "" : b.getName();
+                        return nameA.compareToIgnoreCase(nameB);
+                    });
+                    for (DocumentFile child : children) {
+                        if (!child.isDirectory()) continue;
+                        String childName = child.getName();
+                        if (childName == null || childName.startsWith(".")) continue;
+                        String childSubpath = (subpath == null || subpath.trim().isEmpty())
+                            ? childName
+                            : subpath.trim().replaceAll("^/+|/+$", "") + "/" + childName;
+
+                        JSObject entry = new JSObject();
+                        entry.put("name", childName);
+                        entry.put("subpath", childSubpath);
+                        entry.put("canWrite", child.canWrite());
+                        subfolders.put(entry);
+                    }
+                }
+
+                JSObject response = new JSObject();
+                response.put("subfolders", subfolders);
+                response.put("canWrite", folder.canWrite());
+                call.resolve(response);
+            } catch (Exception error) {
+                Log.e(TAG, "Could not list SAF subfolders", error);
+                call.reject("Could not read subfolders: " + error.getMessage(), error);
+            }
+        });
+    }
+
+    @PluginMethod
+    public void createDestinationFolder(PluginCall call) {
+        String folderName = call.getString("name");
+        String safUri = call.getString("safUri");
+        String subpath = call.getString("subpath", "");
+        String parentPath = call.getString("parentPath", "");
+
+        if (folderName == null || folderName.trim().isEmpty()) {
+            call.reject("A folder name is required.");
+            return;
+        }
+
+        String cleanName = folderName.trim();
+        if (cleanName.contains("/") || cleanName.contains("\\") || ".".equals(cleanName) || "..".equals(cleanName)) {
+            call.reject("Folder name cannot contain slashes or relative path segments.");
+            return;
+        }
+
+        if (safUri != null && !safUri.trim().isEmpty()) {
+            String cleanTreeUri = safUri.startsWith("saf:") ? safUri.substring(4) : safUri;
+            imageFileExecutor.execute(() -> {
+                try {
+                    Uri treeUri = Uri.parse(cleanTreeUri);
+                    DocumentFile parent = resolveSafFolder(treeUri, subpath);
+                    if (parent == null || !parent.isDirectory() || !parent.canWrite()) {
+                        throw new Exception("Android did not allow creating a folder in this location.");
+                    }
+
+                    DocumentFile existing = parent.findFile(cleanName);
+                    DocumentFile target;
+                    if (existing != null) {
+                        if (!existing.isDirectory()) {
+                            throw new Exception("A file with that name already exists.");
+                        }
+                        target = existing;
+                    } else {
+                        target = parent.createDirectory(cleanName);
+                    }
+
+                    if (target == null || !target.isDirectory() || !target.canWrite()) {
+                        throw new Exception("Could not create writable folder '" + cleanName + "'.");
+                    }
+
+                    String nextSubpath = (subpath == null || subpath.trim().isEmpty())
+                        ? cleanName
+                        : subpath.trim().replaceAll("^/+|/+$", "") + "/" + cleanName;
+
+                    JSObject result = new JSObject();
+                    result.put("success", true);
+                    result.put("name", cleanName);
+                    result.put("subpath", nextSubpath);
+                    result.put("uri", "saf:" + cleanTreeUri);
+                    call.resolve(result);
+                } catch (Exception error) {
+                    call.reject("Could not create folder: " + error.getMessage(), error);
+                }
+            });
+            return;
+        }
+
+        String normalizedParent = parentPath == null
+            ? ""
+            : parentPath.trim().replace("\\", "/").replaceAll("^/+|/+$", "");
+        String nextPath = normalizedParent.isEmpty() ? cleanName : normalizedParent + "/" + cleanName;
+
+        if (!isValidMediaPath(nextPath + "/")) {
+            call.reject("Invalid folder path.");
+            return;
+        }
+
+        if (!isMediaStoreVideoPathAllowed(nextPath)) {
+            call.reject("Creating this folder requires granting folder access via the Android folder picker (SAF).");
+            return;
+        }
+
+        try {
+            File extRoot = Environment.getExternalStorageDirectory();
+            if (extRoot != null) {
+                File dir = new File(extRoot, nextPath);
+                if (!dir.exists()) {
+                    dir.mkdirs();
+                }
+            }
+        } catch (Exception ignored) {
+            // MediaStore creates the directory automatically when media is moved into RELATIVE_PATH.
+        }
+
+        JSObject result = new JSObject();
+        result.put("success", true);
+        result.put("name", cleanName);
+        result.put("path", nextPath);
+        result.put("mediaStoreImageWritable", isMediaStoreImagePathAllowed(nextPath));
+        result.put("mediaStoreVideoWritable", isMediaStoreVideoPathAllowed(nextPath));
+        call.resolve(result);
+    }
+
+    static String normalizeRelPath(String path) {
+        if (path == null) return "";
+        return path.trim().replace("\\", "/").replaceAll("^/+|/+$", "");
+    }
+
+    static String[] splitSafDestination(String cleanSafText) {
+        if (cleanSafText == null) return new String[]{"", ""};
+        int sep = cleanSafText.indexOf("::");
+        if (sep < 0) return new String[]{cleanSafText.trim(), ""};
+        return new String[]{
+            cleanSafText.substring(0, sep).trim(),
+            normalizeRelPath(cleanSafText.substring(sep + 2))
+        };
+    }
+
+    private long resolveSourceSize(ContentResolver resolver, Uri sourceUri, long cursorSize) {
+        if (cursorSize > 0) return cursorSize;
+        try (ParcelFileDescriptor pfd = resolver.openFileDescriptor(sourceUri, "r")) {
+            if (pfd != null && pfd.getStatSize() > 0) {
+                return pfd.getStatSize();
+            }
+        } catch (Exception ignored) {
+        }
+        return -1L;
+    }
+
+    private java.util.Set<String> buildSafChildNameSet(DocumentFile folder) {
+        java.util.Set<String> names = new java.util.HashSet<>();
+        DocumentFile[] children = folder.listFiles();
+        if (children != null) {
+            for (DocumentFile child : children) {
+                String n = child.getName();
+                if (n != null) names.add(n);
+            }
+        }
+        return names;
+    }
+
+    static String uniqueNameFromSet(java.util.Set<String> existingNames, String original, String marker) {
+        int n = 0;
+        while (true) {
+            String candidate = original;
+            if (n > 0) {
+                int dot = original.lastIndexOf('.');
+                String suffix = " (" + marker + (n == 1 ? "" : " " + n) + ")";
+                candidate = dot > 0
+                    ? original.substring(0, dot) + suffix + original.substring(dot)
+                    : original + suffix;
+            }
+            if (!existingNames.contains(candidate)) {
+                existingNames.add(candidate);
+                return candidate;
+            }
+            n++;
+        }
+    }
+
+    private String resolveUniqueMediaStoreName(
+        ContentResolver resolver,
+        Uri targetCollection,
+        String targetPathWithSlash,
+        String originalName,
+        java.util.Set<String> reservedNames,
+        String marker
+    ) {
+        String normalizedTarget = normalizeRelPath(targetPathWithSlash);
+        java.util.Set<String> existing = new java.util.HashSet<>(reservedNames);
+        try (Cursor cursor = resolver.query(
+                targetCollection,
+                new String[]{MediaStore.MediaColumns.DISPLAY_NAME, MediaStore.MediaColumns.RELATIVE_PATH},
+                MediaStore.MediaColumns.RELATIVE_PATH + "=? OR " + MediaStore.MediaColumns.RELATIVE_PATH + "=?",
+                new String[]{normalizedTarget + "/", normalizedTarget},
+                null)) {
+            if (cursor != null) {
+                while (cursor.moveToNext()) {
+                    String name = cursor.getString(0);
+                    if (name != null) existing.add(name);
+                }
+            }
+        } catch (Exception queryErr) {
+            Log.w(TAG, "Could not pre-query destination collisions", queryErr);
+        }
+
+        String resolved = uniqueNameFromSet(existing, originalName, marker);
+        reservedNames.add(resolved);
+        return resolved;
+    }
+
+    private long copyStreamAndVerify(
+        ContentResolver resolver,
+        Uri sourceUri,
+        Uri targetUri,
+        String displayName,
+        long expectedSize
+    ) throws Exception {
+        long copiedBytes = 0L;
+        try (InputStream sourceStream = resolver.openInputStream(sourceUri);
+             OutputStream targetStream = resolver.openOutputStream(targetUri, "w");
+             BufferedInputStream in = sourceStream == null ? null : new BufferedInputStream(sourceStream, 256 * 1024);
+             BufferedOutputStream out = targetStream == null ? null : new BufferedOutputStream(targetStream, 256 * 1024)) {
+            if (in == null || out == null) {
+                throw new Exception("Could not open source or destination for " + displayName + ".");
+            }
+            byte[] buffer = new byte[256 * 1024];
+            int count;
+            while ((count = in.read(buffer)) != -1) {
+                out.write(buffer, 0, count);
+                copiedBytes += count;
+            }
+            out.flush();
+        }
+
+        if (copiedBytes <= 0 || (expectedSize > 0 && copiedBytes != expectedSize)) {
+            throw new Exception("Byte count mismatch for " + displayName + " (copied " + copiedBytes + ", expected " + expectedSize + ").");
+        }
+
+        long destinationSize = -1L;
+        if ("media".equals(targetUri.getAuthority())) {
+            try (Cursor c = resolver.query(targetUri, new String[]{MediaStore.MediaColumns.SIZE}, null, null, null)) {
+                if (c != null && c.moveToFirst() && !c.isNull(0)) {
+                    destinationSize = c.getLong(0);
+                }
+            } catch (Exception ignored) {
+            }
+        } else {
+            DocumentFile saved = DocumentFile.fromSingleUri(getContext(), targetUri);
+            if (saved != null) destinationSize = saved.length();
+        }
+
+        if (destinationSize > 0 && destinationSize != copiedBytes) {
+            throw new Exception("Destination size verification failed for " + displayName + " (destination=" + destinationSize + ", copied=" + copiedBytes + ").");
+        }
+
+        try (InputStream verifyStream = resolver.openInputStream(targetUri)) {
+            if (verifyStream == null) {
+                throw new Exception("Destination file is unreadable after copy: " + displayName);
+            }
+        }
+        return copiedBytes;
+    }
+
+    private void scanSafOutputsIfPrimary(Uri treeUri, String subpath, List<String> fileNames) {
+        String basePath = extractDisplayPathFromTreeUri(treeUri);
+        if (basePath.isEmpty() || basePath.contains(":")) return;
+        File extRoot = Environment.getExternalStorageDirectory();
+        if (extRoot == null) return;
+
+        String combinedRel = normalizeRelPath(subpath).isEmpty()
+            ? normalizeRelPath(basePath)
+            : normalizeRelPath(basePath) + "/" + normalizeRelPath(subpath);
+
+        List<String> paths = new ArrayList<>();
+        for (String name : fileNames) {
+            File file = new File(new File(extRoot, combinedRel), name);
+            if (file.exists()) {
+                paths.add(file.getAbsolutePath());
+            }
+        }
+        if (!paths.isEmpty()) {
+            MediaScannerConnection.scanFile(getContext(), paths.toArray(new String[0]), null, null);
+        }
+    }
+
     @PluginMethod
     public void moveMedia(PluginCall call) {
         if (Build.VERSION.SDK_INT < 30) {
@@ -754,24 +1331,32 @@ public void deleteMedia(PluginCall call) {
             moveToSafFolder(call, inputUris, destination.substring(4));
             return;
         }
-        destination = destination.replace("\\", "/");
-        while (destination.startsWith("/")) destination = destination.substring(1);
-        destination = destination.replaceAll("/+$", "");
-        if (!destination.endsWith("/")) destination += "/";
-        if (!isValidMediaPath(destination)) {
+
+        destination = normalizeRelPath(destination);
+        if (destination.isEmpty()) {
+            call.reject("Invalid destination folder path.");
+            return;
+        }
+        final String targetPathWithSlash = destination + "/";
+        if (!isValidMediaPath(targetPathWithSlash)) {
             call.reject("Invalid destination folder path.");
             return;
         }
 
-        final String targetPath = destination;
         final List<Uri> sourceUris = new ArrayList<>();
         final List<String> originalPaths = new ArrayList<>();
+        final List<String> originalNames = new ArrayList<>();
+        final List<String> targetNames = new ArrayList<>();
+        final List<Long> expectedSizes = new ArrayList<>();
         final List<String> mediaTypes = new ArrayList<>();
 
         try {
             ContentResolver resolver = getContext().getContentResolver();
+            java.util.Set<String> reservedImageNames = new java.util.HashSet<>();
+            java.util.Set<String> reservedVideoNames = new java.util.HashSet<>();
+            String expectedVolume = null;
 
-            // Preflight every item before requesting permission or moving anything.
+            // Preflight every item BEFORE showing Android's write-confirmation dialog.
             for (int i = 0; i < inputUris.length(); i++) {
                 String uriValue = inputUris.getString(i);
                 if (uriValue == null || !uriValue.startsWith("content://")) {
@@ -781,27 +1366,71 @@ public void deleteMedia(PluginCall call) {
                 Uri uri = Uri.parse(uriValue);
                 String mimeType;
                 String originalPath;
+                String displayName;
+                long size = -1L;
+                String volumeName = null;
                 try (Cursor cursor = resolver.query(
                         uri,
-                        new String[]{MediaStore.MediaColumns.MIME_TYPE, MediaStore.MediaColumns.RELATIVE_PATH},
+                        new String[]{
+                            MediaStore.MediaColumns.MIME_TYPE,
+                            MediaStore.MediaColumns.RELATIVE_PATH,
+                            MediaStore.MediaColumns.DISPLAY_NAME,
+                            MediaStore.MediaColumns.SIZE,
+                            MediaStore.MediaColumns.VOLUME_NAME
+                        },
                         null, null, null)) {
                     if (cursor == null || !cursor.moveToFirst()) {
                         throw new Exception("Cannot read media details for item " + (i + 1) + ".");
                     }
                     mimeType = cursor.getString(0);
                     originalPath = cursor.getString(1);
+                    displayName = cursor.getString(2);
+                    if (!cursor.isNull(3)) size = cursor.getLong(3);
+                    volumeName = cursor.getString(4);
                 }
 
                 if (mimeType == null || !(mimeType.startsWith("image/") || mimeType.startsWith("video/"))) {
-                    throw new Exception("Item " + (i + 1) + " is not an image or video supported by Nemo Gallery Move.");
+                    throw new Exception("Item " + (i + 1) + " is not a supported image or video.");
                 }
 
-                // Do not hardcode destination folder names here. Attempt the requested
-                // MediaStore RELATIVE_PATH and let Android validate it; errors are returned
-                // with item URI, MIME type, and target path for diagnosis.
+                boolean isVideo = mimeType.startsWith("video/");
+                if (isVideo ? !isMediaStoreVideoPathAllowed(destination) : !isMediaStoreImagePathAllowed(destination)) {
+                    throw new Exception(
+                        "Direct MediaStore move cannot write " + (isVideo ? "videos" : "images")
+                            + " to '" + destination + "'. Choose or grant folder access (SAF) for this folder."
+                    );
+                }
+
+                if (volumeName != null && !volumeName.isEmpty()) {
+                    if (expectedVolume == null) {
+                        expectedVolume = volumeName;
+                    } else if (!expectedVolume.equals(volumeName)) {
+                        throw new Exception("Selected items span multiple storage volumes. Move items per storage volume or use a SAF destination folder.");
+                    }
+                }
+
+                long verifiedSize = resolveSourceSize(resolver, uri, size);
+                String safeName = (displayName == null || displayName.trim().isEmpty())
+                    ? "Media_" + System.currentTimeMillis()
+                    : displayName;
+                Uri collection = isVideo
+                    ? MediaStore.Video.Media.EXTERNAL_CONTENT_URI
+                    : MediaStore.Images.Media.EXTERNAL_CONTENT_URI;
+                java.util.Set<String> reserved = isVideo ? reservedVideoNames : reservedImageNames;
+                String resolvedName = resolveUniqueMediaStoreName(
+                    resolver,
+                    collection,
+                    targetPathWithSlash,
+                    safeName,
+                    reserved,
+                    "moved"
+                );
 
                 sourceUris.add(uri);
                 originalPaths.add(originalPath == null ? "" : originalPath);
+                originalNames.add(safeName);
+                targetNames.add(resolvedName);
+                expectedSizes.add(verifiedSize);
                 mediaTypes.add(mimeType);
             }
 
@@ -810,24 +1439,32 @@ public void deleteMedia(PluginCall call) {
                 return;
             }
 
-            Log.i(TAG, "Move request: count=" + sourceUris.size() + ", destination=" + targetPath
-                + ", types=" + mediaTypes);
+            Log.i(TAG, "MediaStore move request: count=" + sourceUris.size() + ", destination=" + targetPathWithSlash);
 
             PendingIntent writeRequest = MediaStore.createWriteRequest(resolver, sourceUris);
-            pendingMoveTargetPath = targetPath;
+            pendingMoveTargetPath = targetPathWithSlash;
             pendingMoveOriginalPaths.clear();
             pendingMoveOriginalPaths.addAll(originalPaths);
+            pendingMoveOriginalNames.clear();
+            pendingMoveOriginalNames.addAll(originalNames);
+            pendingMoveTargetNames.clear();
+            pendingMoveTargetNames.addAll(targetNames);
+            pendingMoveExpectedSizes.clear();
+            pendingMoveExpectedSizes.addAll(expectedSizes);
             launchMediaMutation(call, "move-path", writeRequest, sourceUris, java.util.Collections.emptyList());
 
         } catch (Exception e) {
             pendingMoveTargetPath = null;
             pendingMoveOriginalPaths.clear();
-            Log.e(TAG, "Move preflight/request failed. Destination=" + targetPath, e);
+            pendingMoveOriginalNames.clear();
+            pendingMoveTargetNames.clear();
+            pendingMoveExpectedSizes.clear();
+            Log.e(TAG, "Move preflight/request failed. Destination=" + targetPathWithSlash, e);
             call.reject("Move could not be prepared: " + e.getMessage(), e);
         }
     }
 
-    private void moveToSafFolder(PluginCall call, JSArray values, String treeUriText) {
+    private void moveToSafFolder(PluginCall call, JSArray values, String safDestinationText) {
         if (Build.VERSION.SDK_INT < 30) {
             call.unavailable("Moving shared media requires Android 11 or newer.");
             return;
@@ -837,9 +1474,14 @@ public void deleteMedia(PluginCall call) {
             return;
         }
 
-        imageFileExecutor.execute(() -> {
+        String[] safParts = splitSafDestination(safDestinationText);
+        final String treeUriText = safParts[0];
+        final String subpath = safParts[1];
+
+        mediaMutationExecutor.execute(() -> {
             List<Uri> created = new ArrayList<>();
             List<Uri> sources = new ArrayList<>();
+            List<String> createdNames = new ArrayList<>();
             JSArray resultItems = new JSArray();
             try {
                 Uri treeUri = Uri.parse(treeUriText);
@@ -852,12 +1494,19 @@ public void deleteMedia(PluginCall call) {
                 }
                 if (!hasWriteGrant) throw new Exception("Folder access has expired. Choose the destination folder again.");
 
-                DocumentFile folder = DocumentFile.fromTreeUri(getContext(), treeUri);
+                DocumentFile folder = resolveSafFolder(treeUri, subpath);
                 if (folder == null || !folder.isDirectory() || !folder.canWrite()) {
                     throw new Exception("Selected destination folder is not writable.");
                 }
 
+                String displayBase = extractDisplayPathFromTreeUri(treeUri);
+                String displayFullPath = subpath.isEmpty()
+                    ? displayBase
+                    : (displayBase.isEmpty() ? subpath : displayBase + "/" + subpath);
+
+                java.util.Set<String> existingNames = buildSafChildNameSet(folder);
                 ContentResolver resolver = getContext().getContentResolver();
+
                 for (int i = 0; i < values.length(); i++) {
                     String uriValue = values.getString(i);
                     if (uriValue == null || !uriValue.startsWith("content://")) {
@@ -866,57 +1515,39 @@ public void deleteMedia(PluginCall call) {
                     Uri sourceUri = Uri.parse(uriValue);
                     String name;
                     String mime;
-                    long expectedSize = -1;
+                    long cursorSize = -1L;
                     try (Cursor cursor = resolver.query(sourceUri,
                             new String[]{MediaStore.MediaColumns.DISPLAY_NAME, MediaStore.MediaColumns.MIME_TYPE, MediaStore.MediaColumns.SIZE},
                             null, null, null)) {
                         if (cursor == null || !cursor.moveToFirst()) throw new Exception("Cannot read source item " + (i + 1) + ".");
                         name = cursor.getString(0);
                         mime = cursor.getString(1);
-                        int sizeIndex = cursor.getColumnIndex(MediaStore.MediaColumns.SIZE);
-                        if (sizeIndex >= 0 && !cursor.isNull(sizeIndex)) expectedSize = cursor.getLong(sizeIndex);
+                        if (!cursor.isNull(2)) cursorSize = cursor.getLong(2);
                     }
                     if (mime == null || !(mime.startsWith("image/") || mime.startsWith("video/"))) {
                         throw new Exception("Item " + (i + 1) + " is not a supported image or video.");
                     }
                     if (name == null || name.isEmpty()) name = "Media_" + System.currentTimeMillis();
 
-                    String candidate = uniqueDocumentName(folder, name, "moved");
+                    long expectedSize = resolveSourceSize(resolver, sourceUri, cursorSize);
+                    String candidate = uniqueNameFromSet(existingNames, name, "moved");
                     DocumentFile target = folder.createFile(mime, candidate);
                     if (target == null) throw new Exception("Could not create destination file: " + candidate);
                     created.add(target.getUri());
+                    createdNames.add(candidate);
 
-                    long copiedBytes = 0;
-                    try (InputStream sourceStream = resolver.openInputStream(sourceUri);
-                         OutputStream targetStream = resolver.openOutputStream(target.getUri(), "w");
-                         BufferedInputStream in = sourceStream == null ? null : new BufferedInputStream(sourceStream, 256 * 1024);
-                         BufferedOutputStream out = targetStream == null ? null : new BufferedOutputStream(targetStream, 256 * 1024)) {
-                        if (in == null || out == null) throw new Exception("Could not open source or destination for " + name + ".");
-                        byte[] buffer = new byte[256 * 1024];
-                        int count;
-                        while ((count = in.read(buffer)) != -1) {
-                            out.write(buffer, 0, count);
-                            copiedBytes += count;
-                        }
-                        out.flush();
-                    }
-
-                    DocumentFile saved = DocumentFile.fromSingleUri(getContext(), target.getUri());
-                    long destinationSize = saved != null ? saved.length() : -1;
-                    if (copiedBytes <= 0 || (expectedSize >= 0 && copiedBytes != expectedSize)
-                            || (destinationSize >= 0 && destinationSize != copiedBytes)) {
-                        throw new Exception("Copy verification failed for " + name + " (copied " + copiedBytes
-                                + " bytes; source " + expectedSize + "; destination " + destinationSize + ").");
-                    }
+                    copyStreamAndVerify(resolver, sourceUri, target.getUri(), candidate, expectedSize);
 
                     sources.add(sourceUri);
                     JSObject item = new JSObject();
                     item.put("sourceUri", sourceUri.toString());
                     item.put("uri", target.getUri().toString());
                     item.put("name", candidate);
-                    item.put("path", "saf:" + treeUriText);
+                    item.put("path", displayFullPath.isEmpty() ? "saf:" + safDestinationText : displayFullPath);
                     resultItems.put(item);
                 }
+
+                scanSafOutputsIfPrimary(treeUri, subpath, createdNames);
 
                 PendingIntent deleteRequest = MediaStore.createDeleteRequest(resolver, sources);
                 getActivity().runOnUiThread(() -> {
@@ -933,64 +1564,70 @@ public void deleteMedia(PluginCall call) {
         });
     }
 
-    private String uniqueDocumentName(DocumentFile folder, String original, String marker) {
-        int n = 0;
-        while (true) {
-            String candidate = original;
-            if (n > 0) {
-                int dot = original.lastIndexOf('.');
-                String suffix = " (" + marker + (n == 1 ? "" : " " + n) + ")";
-                candidate = dot > 0 ? original.substring(0, dot) + suffix + original.substring(dot) : original + suffix;
-            }
-            if (folder.findFile(candidate) == null) return candidate;
-            n++;
-        }
-    }
+    private void copyToSafFolder(PluginCall call, JSArray values, String safDestinationText) {
+        String[] safParts = splitSafDestination(safDestinationText);
+        final String treeUriText = safParts[0];
+        final String subpath = safParts[1];
 
-    private void copyToSafFolder(PluginCall call, JSArray values, String treeUriText) {
         imageFileExecutor.execute(() -> {
             List<Uri> created = new ArrayList<>();
+            List<String> createdNames = new ArrayList<>();
             JSArray resultItems = new JSArray();
             try {
                 Uri treeUri = Uri.parse(treeUriText);
-                DocumentFile folder = DocumentFile.fromTreeUri(getContext(), treeUri);
-                if (folder == null || !folder.isDirectory() || !folder.canWrite()) throw new Exception("Selected folder is not writable.");
+                DocumentFile folder = resolveSafFolder(treeUri, subpath);
+                if (folder == null || !folder.isDirectory() || !folder.canWrite()) {
+                    throw new Exception("Selected folder is not writable.");
+                }
+                String displayBase = extractDisplayPathFromTreeUri(treeUri);
+                String displayFullPath = subpath.isEmpty()
+                    ? displayBase
+                    : (displayBase.isEmpty() ? subpath : displayBase + "/" + subpath);
+                java.util.Set<String> existingNames = buildSafChildNameSet(folder);
                 ContentResolver resolver = getContext().getContentResolver();
-                List<Uri> sourceUris = new ArrayList<>();
+
                 for (int i = 0; i < values.length(); i++) {
                     String uriValue = values.getString(i);
                     if (uriValue == null || !uriValue.startsWith("content://")) throw new Exception("Invalid source media URI.");
                     Uri sourceUri = Uri.parse(uriValue);
                     String name, mime;
-                    try (Cursor c = resolver.query(sourceUri, new String[]{MediaStore.MediaColumns.DISPLAY_NAME, MediaStore.MediaColumns.MIME_TYPE}, null, null, null)) {
+                    long cursorSize = -1L;
+                    try (Cursor c = resolver.query(sourceUri,
+                            new String[]{MediaStore.MediaColumns.DISPLAY_NAME, MediaStore.MediaColumns.MIME_TYPE, MediaStore.MediaColumns.SIZE},
+                            null, null, null)) {
                         if (c == null || !c.moveToFirst()) throw new Exception("Could not read source media details.");
-                        name = c.getString(0); mime = c.getString(1);
+                        name = c.getString(0);
+                        mime = c.getString(1);
+                        if (!c.isNull(2)) cursorSize = c.getLong(2);
                     }
                     if (name == null || name.isEmpty()) name = "Media_" + System.currentTimeMillis();
                     if (mime == null || mime.isEmpty()) mime = "application/octet-stream";
-                    String candidate = uniqueDocumentName(folder, name, "copy");
+
+                    long expectedSize = resolveSourceSize(resolver, sourceUri, cursorSize);
+                    String candidate = uniqueNameFromSet(existingNames, name, "copy");
                     DocumentFile target = folder.createFile(mime, candidate);
                     if (target == null) throw new Exception("Could not create destination file: " + candidate);
                     created.add(target.getUri());
-                    try (InputStream sourceStream = resolver.openInputStream(sourceUri);
-                         OutputStream targetStream = resolver.openOutputStream(target.getUri(), "w")) {
-                        if (sourceStream == null || targetStream == null) throw new Exception("Could not open source or destination file.");
-                        BufferedInputStream in = new BufferedInputStream(sourceStream, 256 * 1024);
-                        BufferedOutputStream out = new BufferedOutputStream(targetStream, 256 * 1024);
-                        byte[] buffer = new byte[256 * 1024]; int count;
-                        while ((count = in.read(buffer)) != -1) out.write(buffer, 0, count);
-                        out.flush();
-                    }
+                    createdNames.add(candidate);
+
+                    copyStreamAndVerify(resolver, sourceUri, target.getUri(), candidate, expectedSize);
+
                     JSObject item = new JSObject();
-                    item.put("sourceUri", sourceUri.toString()); item.put("uri", target.getUri().toString());
-                    item.put("name", candidate); item.put("path", "saf:" + treeUriText);
+                    item.put("sourceUri", sourceUri.toString());
+                    item.put("uri", target.getUri().toString());
+                    item.put("name", candidate);
+                    item.put("path", displayFullPath.isEmpty() ? "saf:" + safDestinationText : displayFullPath);
                     resultItems.put(item);
                 }
-                JSObject response = new JSObject(); response.put("success", true); response.put("items", resultItems);
+
+                scanSafOutputsIfPrimary(treeUri, subpath, createdNames);
+                JSObject response = new JSObject();
+                response.put("success", true);
+                response.put("items", resultItems);
                 getActivity().runOnUiThread(() -> call.resolve(response));
             } catch (Exception e) {
                 for (Uri u : created) deleteDocumentUri(u);
-                Log.e(TAG, "SAF media copy/move failed", e);
+                Log.e(TAG, "SAF media copy failed", e);
                 getActivity().runOnUiThread(() -> call.reject("Operation failed in selected folder: " + e.getMessage(), e));
             }
         });
@@ -998,16 +1635,22 @@ public void deleteMedia(PluginCall call) {
 
     private void deleteDocumentUri(Uri uri) {
         try {
-            // MediaStore copies must be removed through ContentResolver; SAF copies
-            // are document URIs and are removed through DocumentFile.
             if ("media".equals(uri.getAuthority())) {
                 getContext().getContentResolver().delete(uri, null, null);
             } else {
                 DocumentFile doc = DocumentFile.fromSingleUri(getContext(), uri);
-                if (doc != null) doc.delete();
-                else getContext().getContentResolver().delete(uri, null, null);
+                if (doc != null) {
+                    boolean deleted = doc.delete();
+                    if (!deleted) {
+                        Log.w(TAG, "DocumentFile.delete() returned false for " + uri);
+                    }
+                } else {
+                    getContext().getContentResolver().delete(uri, null, null);
+                }
             }
-        } catch (Exception e) { Log.e(TAG, "Could not delete temporary copy", e); }
+        } catch (Exception e) {
+            Log.e(TAG, "Could not delete temporary copy", e);
+        }
     }
 
     @PluginMethod
@@ -1034,189 +1677,96 @@ public void deleteMedia(PluginCall call) {
 
         destination = destination.trim();
         final boolean safDestination = destination.startsWith("saf:");
-        if (!safDestination) {
-            destination = destination.replace("\\", "/");
-            if (!destination.endsWith("/")) destination += "/";
-            if (!isValidMediaPath(destination)) {
-                call.reject("Invalid destination folder path.");
-                return;
-            }
-        }
-        final String targetPath = destination;
         if (safDestination) {
-            copyToSafFolder(call, values, targetPath.substring(4));
+            copyToSafFolder(call, values, destination.substring(4));
             return;
         }
+
+        String cleanDest = normalizeRelPath(destination);
+        if (cleanDest.isEmpty() || !isValidMediaPath(cleanDest + "/")) {
+            call.reject("Invalid destination folder path.");
+            return;
+        }
+        final String targetPath = cleanDest + "/";
 
         imageFileExecutor.execute(() -> {
             ContentResolver resolver = getContext().getContentResolver();
             JSArray copiedItems = new JSArray();
             List<Uri> createdUris = new ArrayList<>();
+            java.util.Set<String> reservedImageNames = new java.util.HashSet<>();
+            java.util.Set<String> reservedVideoNames = new java.util.HashSet<>();
 
             try {
                 for (int i = 0; i < values.length(); i++) {
                     String uriValue = values.getString(i);
 
-                    if (
-                        uriValue == null
-                        || !uriValue.startsWith("content://")
-                    ) {
+                    if (uriValue == null || !uriValue.startsWith("content://")) {
                         throw new Exception("Invalid source media URI.");
                     }
 
                     Uri sourceUri = Uri.parse(uriValue);
                     String name;
                     String mimeType;
+                    long cursorSize = -1L;
 
-                    try (
-                        Cursor cursor = resolver.query(
+                    try (Cursor cursor = resolver.query(
                             sourceUri,
                             new String[]{
                                 MediaStore.MediaColumns.DISPLAY_NAME,
-                                MediaStore.MediaColumns.MIME_TYPE
+                                MediaStore.MediaColumns.MIME_TYPE,
+                                MediaStore.MediaColumns.SIZE
                             },
-                            null,
-                            null,
-                            null
-                        )
-                    ) {
+                            null, null, null)) {
                         if (cursor == null || !cursor.moveToFirst()) {
-                            throw new Exception(
-                                "Could not read source media information."
-                            );
+                            throw new Exception("Could not read source media information.");
                         }
-
                         name = cursor.getString(0);
                         mimeType = cursor.getString(1);
+                        if (!cursor.isNull(2)) cursorSize = cursor.getLong(2);
                     }
 
                     if (name == null || name.trim().isEmpty()) {
                         name = "Media_" + System.currentTimeMillis();
                     }
-
                     if (mimeType == null || mimeType.isEmpty()) {
                         mimeType = "application/octet-stream";
                     }
 
-                    Uri targetCollection = mimeType.startsWith("video/")
-                        ? MediaStore.Video.Media.EXTERNAL_CONTENT_URI
-                        : MediaStore.Images.Media.EXTERNAL_CONTENT_URI;
-
-                    String originalName = name;
-                    int copyNumber = 0;
-
-                    while (true) {
-                        String candidateName = originalName;
-
-                        if (copyNumber > 0) {
-                            int dot = originalName.lastIndexOf('.');
-
-                            if (dot > 0) {
-                                candidateName =
-                                    originalName.substring(0, dot)
-                                    + " (copy"
-                                    + (copyNumber == 1
-                                        ? ""
-                                        : " " + copyNumber)
-                                    + ")"
-                                    + originalName.substring(dot);
-                            } else {
-                                candidateName =
-                                    originalName
-                                    + " (copy"
-                                    + (copyNumber == 1
-                                        ? ""
-                                        : " " + copyNumber)
-                                    + ")";
-                            }
-                        }
-
-                        boolean exists = false;
-
-                        try (
-                            Cursor duplicateCursor = resolver.query(
-                                targetCollection,
-                                new String[]{
-                                    MediaStore.MediaColumns._ID
-                                },
-                                MediaStore.MediaColumns.DISPLAY_NAME
-                                    + "=? AND "
-                                    + MediaStore.MediaColumns.RELATIVE_PATH
-                                    + "=?",
-                                new String[]{
-                                    candidateName,
-                                    targetPath
-                                },
-                                null
-                            )
-                        ) {
-                            exists = duplicateCursor != null
-                                && duplicateCursor.moveToFirst();
-                        }
-
-                        if (!exists) {
-                            name = candidateName;
-                            break;
-                        }
-
-                        copyNumber++;
-                    }
-
-                    ContentValues valuesToInsert = new ContentValues();
-                    valuesToInsert.put(
-                        MediaStore.MediaColumns.DISPLAY_NAME,
-                        name
-                    );
-                    valuesToInsert.put(
-                        MediaStore.MediaColumns.MIME_TYPE,
-                        mimeType
-                    );
-                    valuesToInsert.put(
-                        MediaStore.MediaColumns.RELATIVE_PATH,
-                        targetPath
-                    );
-
-                    Uri targetUri = resolver.insert(
-                        targetCollection,
-                        valuesToInsert
-                    );
-
-                    if (targetUri == null) {
+                    boolean isVideo = mimeType.startsWith("video/");
+                    if (isVideo ? !isMediaStoreVideoPathAllowed(cleanDest) : !isMediaStoreImagePathAllowed(cleanDest)) {
                         throw new Exception(
-                            "Could not create destination file for " + name
+                            "Direct MediaStore copy cannot write " + (isVideo ? "videos" : "images")
+                                + " to '" + cleanDest + "'. Use a SAF folder grant for this location."
                         );
                     }
 
+                    Uri targetCollection = isVideo
+                        ? MediaStore.Video.Media.EXTERNAL_CONTENT_URI
+                        : MediaStore.Images.Media.EXTERNAL_CONTENT_URI;
+                    java.util.Set<String> reserved = isVideo ? reservedVideoNames : reservedImageNames;
+                    String candidateName = resolveUniqueMediaStoreName(
+                        resolver, targetCollection, targetPath, name, reserved, "copy"
+                    );
+
+                    ContentValues valuesToInsert = new ContentValues();
+                    valuesToInsert.put(MediaStore.MediaColumns.DISPLAY_NAME, candidateName);
+                    valuesToInsert.put(MediaStore.MediaColumns.MIME_TYPE, mimeType);
+                    valuesToInsert.put(MediaStore.MediaColumns.RELATIVE_PATH, targetPath);
+
+                    Uri targetUri = resolver.insert(targetCollection, valuesToInsert);
+                    if (targetUri == null) {
+                        throw new Exception("Could not create destination file for " + candidateName);
+                    }
                     createdUris.add(targetUri);
 
-                    try (
-                        InputStream sourceStream =
-                            resolver.openInputStream(sourceUri);
-                        OutputStream targetStream =
-                            resolver.openOutputStream(targetUri, "w")
-                    ) {
-                        if (sourceStream == null || targetStream == null) {
-                            throw new Exception(
-                                "Could not open source or destination file."
-                            );
-                        }
-                        BufferedInputStream input = new BufferedInputStream(sourceStream, 256 * 1024);
-                        BufferedOutputStream output = new BufferedOutputStream(targetStream, 256 * 1024);
-                        byte[] buffer = new byte[256 * 1024];
-                        int bytesRead;
-
-                        while ((bytesRead = input.read(buffer)) != -1) {
-                            output.write(buffer, 0, bytesRead);
-                        }
-
-                        output.flush();
-                    }
+                    long expectedSize = resolveSourceSize(resolver, sourceUri, cursorSize);
+                    copyStreamAndVerify(resolver, sourceUri, targetUri, candidateName, expectedSize);
 
                     JSObject copied = new JSObject();
                     copied.put("sourceUri", sourceUri.toString());
                     copied.put("uri", targetUri.toString());
-                    copied.put("name", name);
-                    copied.put("path", targetPath);
+                    copied.put("name", candidateName);
+                    copied.put("path", cleanDest);
                     copiedItems.put(copied);
                 }
 
@@ -1224,30 +1774,21 @@ public void deleteMedia(PluginCall call) {
                 response.put("success", true);
                 response.put("items", copiedItems);
 
-                getActivity().runOnUiThread(
-                    () -> call.resolve(response)
-                );
+                getActivity().runOnUiThread(() -> call.resolve(response));
 
             } catch (Exception error) {
                 for (Uri createdUri : createdUris) {
                     try {
                         resolver.delete(createdUri, null, null);
                     } catch (Exception cleanupError) {
-                        Log.e(
-                            TAG,
-                            "Could not clean up failed copy",
-                            cleanupError
-                        );
+                        Log.e(TAG, "Could not clean up failed copy", cleanupError);
                     }
                 }
 
                 Log.e(TAG, "Media copy failed", error);
 
                 getActivity().runOnUiThread(
-                    () -> call.reject(
-                        "Media copy failed: " + error.getMessage(),
-                        error
-                    )
+                    () -> call.reject("Media copy failed: " + error.getMessage(), error)
                 );
             }
         });
@@ -1337,10 +1878,43 @@ public void deleteMedia(PluginCall call) {
     }
 
 
+private JSArray cleanupExpiredImageFiles(
+    File cacheDirectory,
+    String activeImagePath,
+    File currentFile
+) {
+    JSArray deletedPaths = new JSArray();
+    File[] cachedFiles = cacheDirectory.listFiles();
+    if (cachedFiles == null) return deletedPaths;
+
+    String activePath = activeImagePath;
+    if (activePath != null && activePath.startsWith("file:")) {
+        activePath = Uri.parse(activePath).getPath();
+    }
+
+    long cutoff = System.currentTimeMillis() - IMAGE_CACHE_MAX_AGE_MS;
+    for (File cachedFile : cachedFiles) {
+        if (!cachedFile.isFile()
+                || cachedFile.equals(currentFile)
+                || cachedFile.getAbsolutePath().equals(activePath)
+                || cachedFile.lastModified() >= cutoff) {
+            continue;
+        }
+
+        if (cachedFile.delete()) {
+            deletedPaths.put(Uri.fromFile(cachedFile).toString());
+        } else {
+            Log.w(TAG, "Could not remove expired image cache file: " + cachedFile);
+        }
+    }
+    return deletedPaths;
+}
+
 @PluginMethod
 public void getImageFile(PluginCall call) {
     String uriValue = call.getString("uri");
     String name = call.getString("name");
+    String activeImagePath = call.getString("activeImagePath");
 
     if (uriValue == null || uriValue.trim().isEmpty()) {
         call.reject("An image URI is required.");
@@ -1401,6 +1975,12 @@ public void getImageFile(PluginCall call) {
                 fileKey + imageExtension
             );
 
+            JSArray deletedPaths = cleanupExpiredImageFiles(
+                cacheDirectory,
+                activeImagePath,
+                outputFile
+            );
+
             if (!outputFile.exists() || outputFile.length() == 0) {
                 try (
                     InputStream source = getContext()
@@ -1432,11 +2012,14 @@ public void getImageFile(PluginCall call) {
                         output.flush();
                     }
                 }
+            } else {
+                outputFile.setLastModified(System.currentTimeMillis());
             }
 
             JSObject result = new JSObject();
             result.put("path", Uri.fromFile(outputFile).toString());
             result.put("size", outputFile.length());
+            result.put("deletedPaths", deletedPaths);
 
             call.resolve(result);
 
@@ -1760,5 +2343,55 @@ public void getImageFile(PluginCall call) {
             Log.e(TAG, "MediaStore query failed for " + kind, error);
             throw error;
         }
+    }
+
+    @PluginMethod
+    public void recognizeImageText(PluginCall call) {
+        JSArray items = call.getArray("items");
+        if (items == null || items.length() == 0) {
+            JSObject empty = new JSObject();
+            empty.put("results", new JSArray());
+            call.resolve(empty);
+            return;
+        }
+
+        ocrManager.getExecutor().execute(() -> {
+            try {
+                JSArray results = ocrManager.processBatch(getContext(), items);
+                JSObject response = new JSObject();
+                response.put("results", results);
+                call.resolve(response);
+            } catch (Exception error) {
+                Log.e(TAG, "Batch OCR failed", error);
+                call.reject("OCR processing failed: " + error.getMessage(), error);
+            }
+        });
+    }
+
+    @PluginMethod
+    public void recognizeImageData(PluginCall call) {
+        String id = call.getString("id", "");
+        String base64 = call.getString("base64", "");
+
+        if (base64 == null || base64.isEmpty()) {
+            call.reject("Image data is required for OCR.");
+            return;
+        }
+
+        ocrManager.getExecutor().execute(() -> {
+            try {
+                String cleanBase64 = base64;
+                int commaIndex = cleanBase64.indexOf(',');
+                if (commaIndex >= 0) {
+                    cleanBase64 = cleanBase64.substring(commaIndex + 1);
+                }
+                byte[] bytes = Base64.decode(cleanBase64, Base64.DEFAULT);
+                JSObject result = ocrManager.recognizeFromBytes(id, bytes);
+                call.resolve(result);
+            } catch (Exception error) {
+                Log.e(TAG, "Byte OCR failed", error);
+                call.reject("OCR processing failed: " + error.getMessage(), error);
+            }
+        });
     }
 }

@@ -7,17 +7,35 @@ import './AppTwo.css'
 import {
   addAlbum,
   addMedia,
+  clearOcrRecords,
   deleteAlbum,
   deleteMedia,
+  deleteMediaMetadata,
   getAllAlbums,
   getAllMedia,
   getAllMediaMetadata,
+  getAllOcrRecords,
+  migrateMediaMetadataAndOcr,
+  putOcrRecords,
   updateAlbum,
   updateFavorite,
   updateMediaAlbum,
   updateMediaMetadata,
   updateMediaName
 } from './storage'
+import {
+  matchesMediaSearch,
+  normalizeOcrText,
+  runIncrementalOcrIndex
+} from './ocr/ocrService'
+import {
+  buildDestinationFolderIndex,
+  canUseDirectMediaStore,
+  encodeSafDestination,
+  findMatchingSafGrant,
+  getChildDestinationFolders,
+  normalizeRelPath
+} from './media/destinationFolders'
 import {
   chooseMediaFolder,
   scanExistingFolder
@@ -27,16 +45,38 @@ import {
   saveFolderSettings,
   clearFolderSettings
 } from './media/folderStorage'
+import { runIncrementalVisualIndex } from './media/visualIndexService'
 
 const NemoGallery = registerPlugin('NemoGallery')
+const NemoVisualSearch = registerPlugin('NemoVisualSearch')
 const thumbnailCache = new Map()
+const ANDROID_THUMBNAIL_CACHE_LIMIT = 64
 const thumbnailRequests = new Map()
 const androidMediaFileCache = new Map()
 const androidMediaFileRequests = new Map()
 const decodedImageCache = new Map()
 const decodedImageRequests = new Map()
- 
-async function getAndroidMediaFile(item) {
+
+function getCachedThumbnail(id) {
+  const cached = thumbnailCache.get(id)
+  if (!cached) return ''
+
+  thumbnailCache.delete(id)
+  thumbnailCache.set(id, cached)
+  return cached
+}
+
+function cacheThumbnail(id, dataUrl) {
+  thumbnailCache.delete(id)
+  thumbnailCache.set(id, dataUrl)
+
+  while (thumbnailCache.size > ANDROID_THUMBNAIL_CACHE_LIMIT) {
+    const oldestId = thumbnailCache.keys().next().value
+    thumbnailCache.delete(oldestId)
+  }
+}
+
+async function getAndroidMediaFile(item, activeImagePath = '') {
   const key = item.uri
 
   if (androidMediaFileCache.has(key)) {
@@ -49,9 +89,21 @@ async function getAndroidMediaFile(item) {
 
   const request = NemoGallery.getImageFile({
     uri: item.uri,
-    name: item.name
+    name: item.name,
+    activeImagePath
   })
     .then((result) => {
+      for (const deletedPath of result?.deletedPaths || []) {
+        const deletedUrl = Capacitor.convertFileSrc(deletedPath)
+        decodedImageCache.delete(deletedUrl)
+
+        for (const [cachedUri, cachedResult] of androidMediaFileCache) {
+          if (cachedResult.path === deletedPath) {
+            androidMediaFileCache.delete(cachedUri)
+          }
+        }
+      }
+
       if (result?.path) {
         androidMediaFileCache.set(key, result)
 
@@ -131,26 +183,6 @@ function decodeImageUrl(url) {
   return request
 }
 
-async function preloadMediaImage(item) {
-  if (!item || isVideoMedia(item)) return null
-
-  let imageUrl = item.url || ''
-
-  if (item.source === 'android') {
-    if (!item.uri) return null
-
-    const result = await getAndroidMediaFile(item)
-
-    if (!result?.path) return null
-
-    imageUrl = Capacitor.convertFileSrc(result.path)
-  }
-
-  if (!imageUrl) return null
-
-  return decodeImageUrl(imageUrl)
-}
-
 function AndroidThumbnail({ item }) {
   const [src, setSrc] = useState(
     item.url || thumbnailCache.get(item.id) || ''
@@ -160,7 +192,7 @@ function AndroidThumbnail({ item }) {
   const imageRef = useRef(null)
 
   useEffect(() => {
-    const cached = thumbnailCache.get(item.id)
+    const cached = getCachedThumbnail(item.id)
 
     if (cached) {
       setSrc(cached)
@@ -172,8 +204,9 @@ function AndroidThumbnail({ item }) {
     let observer
 
     const loadThumbnail = async () => {
-      if (thumbnailCache.has(item.id)) {
-        setSrc(thumbnailCache.get(item.id))
+      const cachedThumbnail = getCachedThumbnail(item.id)
+      if (cachedThumbnail) {
+        setSrc(cachedThumbnail)
         return
       }
 
@@ -193,7 +226,7 @@ request = NemoGallery.getThumbnail({
         thumbnailRequests.delete(item.id)
 
         if (result?.dataUrl) {
-          thumbnailCache.set(item.id, result.dataUrl)
+          cacheThumbnail(item.id, result.dataUrl)
           if (!cancelled) {
             setSrc(result.dataUrl)
           }
@@ -309,11 +342,51 @@ function App() {
   const [folders, setFolders] = useState([])
   const [currentFolder, setCurrentFolder] = useState(null)
   const [search, setSearch] = useState('')
-  const [ocrSearchEnabled, setOcrSearchEnabled] = useState(true)
+  const [ocrSearchEnabled, setOcrSearchEnabled] = useState(() => {
+    try {
+      const saved = localStorage.getItem('nemo_ocr_search_enabled')
+      return saved === null ? true : saved === 'true'
+    } catch {
+      return true
+    }
+  })
+  const [ocrIndexingEnabled, setOcrIndexingEnabled] = useState(() => {
+    try {
+      const saved = localStorage.getItem('nemo_ocr_indexing_enabled')
+      return saved === null ? true : saved === 'true'
+    } catch {
+      return true
+    }
+  })
+  const [backgroundIndexingPaused, setBackgroundIndexingPaused] = useState(false)
+  const [ocrTextById, setOcrTextById] = useState(() => new Map())
+  const [ocrIndexLoaded, setOcrIndexLoaded] = useState(false)
+  const [ocrRescanNonce, setOcrRescanNonce] = useState(0)
+  const [ocrStatus, setOcrStatus] = useState({
+    running: false,
+    phase: 'idle',
+    totalImages: 0,
+    indexedCount: 0,
+    failedCount: 0,
+    pendingCount: 0
+  })
   const [scannedFolder, setScannedFolder] = useState(null)
   const [selected, setSelected] = useState(null)
   const [loading, setLoading] = useState(true)
   const [androidMediaScanStatus, setAndroidMediaScanStatus] = useState('loading')
+  const [androidImageAccess, setAndroidImageAccess] = useState('unknown')
+  const [visualIndexStatus, setVisualIndexStatus] = useState({
+    running: false,
+    paused: false,
+    phase: 'idle',
+    totalImages: 0,
+    indexedCount: 0,
+    failedCount: 0,
+    inaccessibleCount: 0,
+    unsupportedCount: 0,
+    pendingCount: 0,
+    error: ''
+  })
   const [filter, setFilter] = useState('all')
   const [sort, setSort] = useState('newest')
   const [albums, setAlbums] = useState([])
@@ -323,11 +396,15 @@ function App() {
   const [selectedItems, setSelectedItems] = useState([])
   const [destinationPickerOpen, setDestinationPickerOpen] = useState(false)
   const [destinationOperation, setDestinationOperation] = useState(null)
-  const [destinationFolders, setDestinationFolders] = useState([])
+  const [destinationFolderIndex, setDestinationFolderIndex] = useState(() => new Map())
+  const [destinationCurrentPath, setDestinationCurrentPath] = useState('')
+  const [destinationSafFolders, setDestinationSafFolders] = useState([])
+  const [destinationSafSession, setDestinationSafSession] = useState(null)
+  const [destinationFoldersLoading, setDestinationFoldersLoading] = useState(false)
   const [destinationSelectedFolder, setDestinationSelectedFolder] = useState(null)
   const [destinationProcessing, setDestinationProcessing] = useState(false)
   const [destinationProcessingMessage, setDestinationProcessingMessage] = useState('')
-  const [lastSafDestination, setLastSafDestination] = useState(() => {
+  const [, setLastSafDestination] = useState(() => {
     try { return JSON.parse(localStorage.getItem('nemo_last_saf_destination') || 'null') } catch { return null }
   })
   const [dimensions, setDimensions] = useState(null)
@@ -341,6 +418,21 @@ function App() {
   const [showViewerInfo, setShowViewerInfo] = useState(false)
   const [videoSpeed, setVideoSpeed] = useState(1)
   const [showSettings, setShowSettings] = useState(false)
+  const [visualSearchDiagnostics, setVisualSearchDiagnostics] = useState(null)
+  const [visualSearchDiagnosticsLoading, setVisualSearchDiagnosticsLoading] = useState(false)
+  const [visualSearchDiagnosticsError, setVisualSearchDiagnosticsError] = useState('')
+  const [visualSearchDiagnosticsPageOpen, setVisualSearchDiagnosticsPageOpen] = useState(false)
+  const [visualSearchTokenizerResult, setVisualSearchTokenizerResult] = useState(null)
+  const [visualSearchTokenizerLoading, setVisualSearchTokenizerLoading] = useState(false)
+  const [visualSearchTokenizerError, setVisualSearchTokenizerError] = useState('')
+  const [visualSearchQuery, setVisualSearchQuery] = useState('')
+  const [visualSearchInferenceResult, setVisualSearchInferenceResult] = useState(null)
+  const [visualSearchInferenceLoading, setVisualSearchInferenceLoading] = useState(false)
+  const [visualSearchInferenceError, setVisualSearchInferenceError] = useState('')
+  const [visualSearchImageUri, setVisualSearchImageUri] = useState('')
+  const [visualSearchImageResult, setVisualSearchImageResult] = useState(null)
+  const [visualSearchImageLoading, setVisualSearchImageLoading] = useState(false)
+  const [visualSearchImageError, setVisualSearchImageError] = useState('')
   const cameraInputRef = useRef(null)
 
 const [videoFitMode, setVideoFitMode] = useState('fit')
@@ -354,7 +446,13 @@ const videoControlsTimer = useRef(null)
 const touchStart = useRef(null)
 const viewerCloseTimer = useRef(null)
 const androidScanRunning = useRef(false)
+const scanPromiseRef = useRef(null)
+const mutationInProgressRef = useRef(false)
+const visualIndexRunTokenRef = useRef(0)
 const lastAutomaticScan = useRef(0)
+const ocrRecordsRef = useRef(new Map())
+const ocrRunTokenRef = useRef(0)
+const activeAndroidImagePathRef = useRef('')
 const [zoomScale, setZoomScale] = useState(1)
 const [panOffset, setPanOffset] = useState({ x: 0, y: 0 })
 
@@ -421,6 +519,84 @@ const resetViewerZoom = () => {
     console.log(`[Nemo ${new Date().toLocaleString()}] ${message}`, details)
   }
 
+  const inspectVisualSearchModels = async () => {
+    setVisualSearchDiagnosticsLoading(true)
+    setVisualSearchDiagnostics(null)
+    setVisualSearchDiagnosticsError('')
+
+    try {
+      const result = await NemoVisualSearch.getModelInfo()
+      setVisualSearchDiagnostics(result)
+    } catch (error) {
+      setVisualSearchDiagnostics(null)
+      setVisualSearchDiagnosticsError(
+        error instanceof Error ? error.message : String(error)
+      )
+    } finally {
+      setVisualSearchDiagnosticsLoading(false)
+    }
+  }
+
+  const openVisualSearchDiagnosticsPage = () => {
+    setVisualSearchDiagnosticsPageOpen(true)
+    inspectVisualSearchModels()
+  }
+
+  const runVisualSearchTokenizerDiagnostics = async () => {
+    setVisualSearchTokenizerLoading(true)
+    setVisualSearchTokenizerResult(null)
+    setVisualSearchTokenizerError('')
+
+    try {
+      const result = await NemoVisualSearch.runTokenizerDiagnostics()
+      setVisualSearchTokenizerResult(result)
+    } catch (error) {
+      setVisualSearchTokenizerError(
+        error instanceof Error ? error.message : String(error)
+      )
+    } finally {
+      setVisualSearchTokenizerLoading(false)
+    }
+  }
+
+  const runVisualSearchTextEncoding = async () => {
+    setVisualSearchInferenceLoading(true)
+    setVisualSearchInferenceResult(null)
+    setVisualSearchInferenceError('')
+
+    try {
+      const result = await NemoVisualSearch.diagnoseTextEncoding({
+        query: visualSearchQuery
+      })
+      setVisualSearchInferenceResult(result)
+    } catch (error) {
+      setVisualSearchInferenceError(
+        error instanceof Error ? error.message : String(error)
+      )
+    } finally {
+      setVisualSearchInferenceLoading(false)
+    }
+  }
+
+  const runVisualSearchImageEncoding = async () => {
+    setVisualSearchImageLoading(true)
+    setVisualSearchImageResult(null)
+    setVisualSearchImageError('')
+
+    try {
+      const result = await NemoVisualSearch.diagnoseImageEncoding({
+        uri: visualSearchImageUri
+      })
+      setVisualSearchImageResult(result)
+    } catch (error) {
+      setVisualSearchImageError(
+        error instanceof Error ? error.message : String(error)
+      )
+    } finally {
+      setVisualSearchImageLoading(false)
+    }
+  }
+
   const loadStoredMedia = async () => {
     logDiagnostic('loadStoredMedia: entered')
 
@@ -481,16 +657,24 @@ const resetViewerZoom = () => {
     }
   }
 
-  const testAndroidMedia = async () => {
-    if (androidScanRunning.current) {
-      logDiagnostic('Android scan skipped: already running')
-      return
+  const testAndroidMedia = async ({ force = false } = {}) => {
+    if (scanPromiseRef.current) {
+      if (!force) {
+        logDiagnostic('Android scan skipped: already running')
+        return scanPromiseRef.current
+      }
+      try {
+        await scanPromiseRef.current
+      } catch {
+        // Ignore prior scan failure before running forced refresh
+      }
     }
 
     androidScanRunning.current = true
     lastAutomaticScan.current = Date.now()
     logDiagnostic('Automatic Android gallery scan started')
 
+    const runScan = (async () => {
     try {
       logDiagnostic('Requesting Android media permissions')
       const permission = await Promise.race([
@@ -505,6 +689,13 @@ const resetViewerZoom = () => {
       ])
 
       logDiagnostic('Permission request completed', permission)
+      setAndroidImageAccess(
+        permission?.images || permission?.legacy
+          ? 'full'
+          : permission?.selected
+            ? 'partial'
+            : 'none'
+      )
 if (!permission?.granted) {
   logDiagnostic('Media access denied or not granted', permission)
   setAndroidMediaScanStatus('unavailable')
@@ -588,19 +779,197 @@ const updatedAndroid = androidItems.map((item) => {
   setAndroidMediaScanStatus('unavailable')
 } finally {
       androidScanRunning.current = false
+      scanPromiseRef.current = null
+    }
+    })()
+
+    scanPromiseRef.current = runScan
+    return runScan
+  }
+
+  const loadOcrIndex = async () => {
+    try {
+      const records = await getAllOcrRecords()
+      const recordMap = new Map()
+      const textMap = new Map()
+      for (const record of records) {
+        if (!record?.id) continue
+        recordMap.set(record.id, record)
+        if (record.normalizedText) {
+          textMap.set(record.id, record.normalizedText)
+        }
+      }
+      ocrRecordsRef.current = recordMap
+      setOcrTextById(textMap)
+    } catch (error) {
+      console.error('Failed to load OCR index:', error)
+    } finally {
+      setOcrIndexLoaded(true)
     }
   }
+
+  const rescanOcrIndex = async () => {
+    try {
+      ocrRunTokenRef.current += 1
+      await clearOcrRecords()
+      ocrRecordsRef.current = new Map()
+      setOcrTextById(new Map())
+      setOcrRescanNonce((n) => n + 1)
+    } catch (error) {
+      console.error('Failed to reset OCR index:', error)
+    }
+  }
+
+  useEffect(() => {
+    try {
+      localStorage.setItem('nemo_ocr_search_enabled', String(ocrSearchEnabled))
+    } catch {
+      // Ignore storage errors
+    }
+  }, [ocrSearchEnabled])
+
+  useEffect(() => {
+    try {
+      localStorage.setItem('nemo_ocr_indexing_enabled', String(ocrIndexingEnabled))
+    } catch {
+      // Ignore storage errors
+    }
+  }, [ocrIndexingEnabled])
 
   useEffect(() => {
     logDiagnostic('App mounted; starting startup tasks')
     loadStoredMedia()
     loadAlbums()
+    loadOcrIndex()
     restoreScannedFolder()
     testAndroidMedia()
   }, [])
 
   useEffect(() => {
+    if (!ocrIndexLoaded) return
+
+    const token = ++ocrRunTokenRef.current
+    runIncrementalOcrIndex({
+      mediaList: media,
+      existingRecordsMap: ocrRecordsRef.current,
+      plugin: NemoGallery,
+      isNative: Capacitor.isNativePlatform(),
+      enabled: ocrIndexingEnabled,
+      persistRecords: putOcrRecords,
+      onBatchComplete: (newRecords) => {
+        if (ocrRunTokenRef.current !== token) return
+        setOcrTextById((current) => {
+          const next = new Map(current)
+          let changed = false
+          for (const rec of newRecords) {
+            if (rec.normalizedText) {
+              if (next.get(rec.id) !== rec.normalizedText) {
+                next.set(rec.id, rec.normalizedText)
+                changed = true
+              }
+            } else if (next.has(rec.id)) {
+              next.delete(rec.id)
+              changed = true
+            }
+          }
+          return changed ? next : current
+        })
+      },
+      onStatusChange: (status) => {
+        if (ocrRunTokenRef.current === token) {
+          setOcrStatus(status)
+        }
+      },
+      shouldStop: () => ocrRunTokenRef.current !== token,
+      shouldPause: () => (
+        backgroundIndexingPaused
+        || mutationInProgressRef.current
+        || destinationProcessing
+        || (
+          media.some((item) => item.source === 'android')
+          && androidMediaScanStatus !== 'ready'
+        )
+        || document.visibilityState !== 'visible'
+      )
+    }).catch((error) => {
+      console.error('OCR indexing error:', error)
+      if (ocrRunTokenRef.current === token) {
+        setOcrStatus((current) => ({
+          ...current,
+          running: false,
+          phase: 'error',
+          error: error instanceof Error ? error.message : String(error)
+        }))
+      }
+    })
+
+    return () => {
+      ocrRunTokenRef.current += 1
+    }
+  }, [
+    media,
+    ocrIndexLoaded,
+    ocrIndexingEnabled,
+    destinationProcessing,
+    androidMediaScanStatus,
+    backgroundIndexingPaused,
+    ocrRescanNonce
+  ])
+
+  useEffect(() => {
+    if (androidMediaScanStatus === 'loading') return
+
+    const token = ++visualIndexRunTokenRef.current
+    runIncrementalVisualIndex({
+      mediaItems: media,
+      encodeImage: (uri) => NemoVisualSearch.diagnoseImageEncoding({ uri }),
+      batchSize: 1,
+      shouldStop: () => visualIndexRunTokenRef.current !== token,
+      shouldPause: () => (
+        mutationInProgressRef.current
+        || destinationProcessing
+        || backgroundIndexingPaused
+        || (
+          media.some((item) => item.source === 'android')
+          && androidMediaScanStatus !== 'ready'
+        )
+        || document.visibilityState !== 'visible'
+      ),
+      scanScope: androidImageAccess,
+      onProgress: (progress) => {
+        if (visualIndexRunTokenRef.current === token) {
+          setVisualIndexStatus((current) => ({ ...current, ...progress }))
+        }
+      }
+    }).catch((error) => {
+      console.error('TinyCLIP image indexing error:', error)
+      if (visualIndexRunTokenRef.current === token) {
+        setVisualIndexStatus((current) => ({
+          ...current,
+          running: false,
+          paused: false,
+          phase: 'error',
+          error: error instanceof Error ? error.message : String(error)
+        }))
+      }
+    })
+
+    return () => {
+      visualIndexRunTokenRef.current += 1
+    }
+  }, [
+    media,
+    androidMediaScanStatus,
+    androidImageAccess,
+    destinationProcessing,
+    backgroundIndexingPaused
+  ])
+
+  useEffect(() => {
     const refreshGallery = () => {
+      if (mutationInProgressRef.current) {
+        return
+      }
       if (
         document.visibilityState === 'visible' &&
         Date.now() - lastAutomaticScan.current > 5000
@@ -686,26 +1055,31 @@ const updatedAndroid = androidItems.map((item) => {
         file.type.startsWith('video/')
     )
 
-    for (const file of validFiles) {
-      try {
-        const id = await addMedia(file)
+    mutationInProgressRef.current = true
+    try {
+      for (const file of validFiles) {
+        try {
+          const id = await addMedia(file)
 
-        setMedia((currentMedia) => [
-          ...currentMedia,
-          {
-            id,
-            name: file.name,
-            type: file.type,
-            file,
-            favorite: false,
-            albumId: null,
-            createdAt: Date.now(),
-            url: URL.createObjectURL(file)
-          }
-        ])
-      } catch (error) {
-        console.error('Failed to save media:', error)
+          setMedia((currentMedia) => [
+            ...currentMedia,
+            {
+              id,
+              name: file.name,
+              type: file.type,
+              file,
+              favorite: false,
+              albumId: null,
+              createdAt: Date.now(),
+              url: URL.createObjectURL(file)
+            }
+          ])
+        } catch (error) {
+          console.error('Failed to save media:', error)
+        }
       }
+    } finally {
+      mutationInProgressRef.current = false
     }
     event.target.value = ''
   }
@@ -714,6 +1088,7 @@ const removeMedia = async (index) => {
   const item = media[index]
   if (!item) return
 
+  mutationInProgressRef.current = true
   try {
     if (item.source === 'android') {
       const result = await NemoGallery.deleteMedia({
@@ -721,6 +1096,7 @@ const removeMedia = async (index) => {
       })
 
       if (result?.cancelled || result?.success === false) return
+      await deleteMediaMetadata(item.id)
     } else {
       if (!window.confirm(`Delete "${item.name}" from Nemo?`)) return
 
@@ -731,6 +1107,13 @@ const removeMedia = async (index) => {
       }
     }
 
+    ocrRecordsRef.current.delete(item.id)
+    setOcrTextById((current) => {
+      if (!current.has(item.id)) return current
+      const next = new Map(current)
+      next.delete(item.id)
+      return next
+    })
     thumbnailCache.delete(item.id)
 
     setMedia((currentMedia) =>
@@ -743,6 +1126,8 @@ const removeMedia = async (index) => {
   } catch (error) {
     console.error('Failed to delete media:', error)
     window.alert('Could not delete this file.')
+  } finally {
+    mutationInProgressRef.current = false
   }
 }
 
@@ -827,6 +1212,7 @@ const toggleFavorite = async (index) => {
 
   const newFavorite = !item.favorite
 
+  mutationInProgressRef.current = true
   try {
     if (item.source === 'android') {
       await updateMediaMetadata(item.id, {
@@ -845,6 +1231,8 @@ const toggleFavorite = async (index) => {
     )
   } catch (error) {
     console.error('Failed to update favorite:', error)
+  } finally {
+    mutationInProgressRef.current = false
   }
 }
 
@@ -887,6 +1275,7 @@ const renameMediaItem = async (item) => {
     newName += oldExtension
   }
 
+  mutationInProgressRef.current = true
   try {
     if (item.source === 'android') {
       const result = await NemoGallery.renameMedia({
@@ -915,6 +1304,8 @@ const renameMediaItem = async (item) => {
   } catch (error) {
     console.error('Failed to rename media:', error)
     window.alert('Could not rename this file.')
+  } finally {
+    mutationInProgressRef.current = false
   }
 }
 
@@ -943,6 +1334,7 @@ const renameSelected = async () => {
     }
   })
 
+  mutationInProgressRef.current = true
   try {
     const androidItems = renamedItems.filter(
       ({ item }) => item.source === 'android'
@@ -984,6 +1376,29 @@ const renameSelected = async () => {
   } catch (error) {
     console.error('Failed to rename selected media:', error)
     window.alert('Could not rename the selected files.')
+  } finally {
+    mutationInProgressRef.current = false
+  }
+}
+
+const loadDestinationStorageState = async () => {
+  const allAndroidMedia = media.filter((item) => item.source === 'android')
+  let nativeFolders = []
+  let safFolders = []
+
+  if (Capacitor.isNativePlatform()) {
+    try {
+      const response = await NemoGallery.listStorageFolders()
+      nativeFolders = Array.isArray(response?.folders) ? response.folders : []
+      safFolders = Array.isArray(response?.safFolders) ? response.safFolders : []
+    } catch (error) {
+      console.warn('Could not list native storage folders, using media-derived list:', error)
+    }
+  }
+
+  return {
+    folderIndex: buildDestinationFolderIndex(nativeFolders, allAndroidMedia),
+    safFolders
   }
 }
 
@@ -1005,62 +1420,211 @@ const openDestinationPicker = async (operation) => {
 
   setDestinationOperation(operation)
   setDestinationSelectedFolder(null)
-  const allAndroidMedia = media.filter((item) => item.source === 'android')
-  const folderPaths = new Set()
-
-  allAndroidMedia.forEach((item) => {
-    const parts = String(item.path || '').replace(/^\/+|\/+$/g, '').split('/').filter(Boolean)
-    for (let i = 1; i <= parts.length; i++) {
-      folderPaths.add(parts.slice(0, i).join('/'))
-    }
-  })
-
-  const destinationOptions = Array.from(folderPaths).map((path) => {
-    const folderItems = allAndroidMedia.filter((item) => {
-      const itemPath = String(item.path || '').replace(/^\/+|\/+$/g, '')
-      return itemPath === path || itemPath.startsWith(`${path}/`)
-    })
-    const parts = path.split('/').filter(Boolean)
-    return {
-      path,
-      name: parts[parts.length - 1] || path,
-      parentLabel: parts.slice(0, -1).join('  ›  '),
-      items: folderItems
-    }
-  }).sort((a, b) => a.path.localeCompare(b.path))
-
-  setDestinationFolders(destinationOptions)
+  setDestinationCurrentPath('')
+  setDestinationSafSession(null)
   setDestinationPickerOpen(true)
+  setDestinationFoldersLoading(true)
+
+  try {
+    const { folderIndex, safFolders } = await loadDestinationStorageState()
+    setDestinationFolderIndex(folderIndex)
+    setDestinationSafFolders(safFolders)
+  } finally {
+    setDestinationFoldersLoading(false)
+  }
 }
 
-const navigateDestinationFolder = (folder) => {
-  setDestinationSelectedFolder({ ...folder, isSaf: false })
+const enterStorageFolder = (folder) => {
+  const cleanPath = normalizeRelPath(folder?.path || '')
+  setDestinationSafSession(null)
+  setDestinationCurrentPath(cleanPath)
+  if (!cleanPath) {
+    setDestinationSelectedFolder(null)
+    return
+  }
+  const node = destinationFolderIndex.get(cleanPath) || folder
+  setDestinationSelectedFolder({
+    ...node,
+    path: cleanPath,
+    isSaf: false
+  })
 }
 
-const goBackDestinationFolder = () => {
+const enterSafFolder = async (safFolder, subpath = '') => {
+  const safUri = safFolder.uri || safFolder.safUri
+  const cleanSubpath = normalizeRelPath(subpath)
+  setDestinationFoldersLoading(true)
+  try {
+    const res = await NemoGallery.listSafSubfolders({
+      uri: safUri,
+      subpath: cleanSubpath
+    })
+    const subfolders = Array.isArray(res?.subfolders) ? res.subfolders : []
+    const rootName = safFolder.rootName || safFolder.name || 'Granted folder'
+    const baseDisplay = normalizeRelPath(safFolder.displayPath || rootName)
+    const activeName = cleanSubpath
+      ? cleanSubpath.split('/').filter(Boolean).pop()
+      : rootName
+
+    setDestinationSafSession({
+      safUri,
+      rootName,
+      displayPath: safFolder.displayPath || '',
+      subpath: cleanSubpath,
+      subfolders,
+      canWrite: res?.canWrite !== false
+    })
+    setDestinationSelectedFolder({
+      path: encodeSafDestination(safUri, cleanSubpath),
+      safUri,
+      subpath: cleanSubpath,
+      name: activeName,
+      displayPath: cleanSubpath ? `${baseDisplay}/${cleanSubpath}` : baseDisplay,
+      isSaf: true,
+      canWrite: res?.canWrite !== false
+    })
+  } catch (error) {
+    console.error('Could not open SAF folder:', error)
+    window.alert(`Could not open folder.\n\n${error.message || ''}`)
+  } finally {
+    setDestinationFoldersLoading(false)
+  }
+}
+
+const goBackDestinationFolder = async () => {
+  if (destinationSafSession) {
+    const parts = normalizeRelPath(destinationSafSession.subpath).split('/').filter(Boolean)
+    if (parts.length > 0) {
+      const parentSubpath = parts.slice(0, -1).join('/')
+      await enterSafFolder(
+        {
+          uri: destinationSafSession.safUri,
+          name: destinationSafSession.rootName,
+          displayPath: destinationSafSession.displayPath
+        },
+        parentSubpath
+      )
+      return
+    }
+    setDestinationSafSession(null)
+    setDestinationSelectedFolder(null)
+    return
+  }
+
+  if (destinationCurrentPath) {
+    const parts = normalizeRelPath(destinationCurrentPath).split('/').filter(Boolean)
+    const parentPath = parts.slice(0, -1).join('/')
+    setDestinationCurrentPath(parentPath)
+    if (parentPath) {
+      const parentNode = destinationFolderIndex.get(parentPath)
+      setDestinationSelectedFolder(
+        parentNode ? { ...parentNode, isSaf: false } : { path: parentPath, name: parts[parts.length - 2], isSaf: false }
+      )
+    } else {
+      setDestinationSelectedFolder(null)
+    }
+    return
+  }
+
   setDestinationSelectedFolder(null)
+}
+
+const handleCreateDestinationFolder = async () => {
+  const folderName = window.prompt('Enter new folder name')
+  if (!folderName || !folderName.trim()) return
+  const cleanName = folderName.trim()
+
+  try {
+    if (destinationSafSession) {
+      const res = await NemoGallery.createDestinationFolder({
+        safUri: destinationSafSession.safUri,
+        subpath: destinationSafSession.subpath,
+        name: cleanName
+      })
+      await enterSafFolder(
+        {
+          uri: destinationSafSession.safUri,
+          name: destinationSafSession.rootName,
+          displayPath: destinationSafSession.displayPath
+        },
+        res?.subpath || (destinationSafSession.subpath ? `${destinationSafSession.subpath}/${cleanName}` : cleanName)
+      )
+      return
+    }
+
+    if (!destinationCurrentPath) {
+      window.alert('Open a folder first (such as Pictures, DCIM, Movies, or a granted device folder) to create a subfolder inside it.')
+      return
+    }
+
+    const matchingGrant = findMatchingSafGrant(destinationCurrentPath, destinationSafFolders)
+    if (matchingGrant) {
+      const res = await NemoGallery.createDestinationFolder({
+        safUri: matchingGrant.safUri,
+        subpath: matchingGrant.subpath,
+        name: cleanName
+      })
+      const { folderIndex, safFolders } = await loadDestinationStorageState()
+      const createdPath = `${destinationCurrentPath}/${cleanName}`
+      const nextIndex = buildDestinationFolderIndex(
+        [...Array.from(folderIndex.values()), { path: createdPath }],
+        media.filter((item) => item.source === 'android')
+      )
+      setDestinationFolderIndex(nextIndex)
+      setDestinationSafFolders(safFolders)
+      if (res?.subpath !== undefined) {
+        const node = nextIndex.get(createdPath) || { path: createdPath, name: cleanName }
+        enterStorageFolder(node)
+      }
+      return
+    }
+
+    const res = await NemoGallery.createDestinationFolder({
+      parentPath: destinationCurrentPath,
+      name: cleanName
+    })
+    const createdPath = normalizeRelPath(res?.path || `${destinationCurrentPath}/${cleanName}`)
+    const nextIndex = buildDestinationFolderIndex(
+      [...Array.from(destinationFolderIndex.values()), { path: createdPath }],
+      media.filter((item) => item.source === 'android')
+    )
+    setDestinationFolderIndex(nextIndex)
+    enterStorageFolder(nextIndex.get(createdPath) || { path: createdPath, name: cleanName })
+  } catch (error) {
+    console.error('Could not create folder:', error)
+    window.alert(`Could not create folder.\n\n${error.message || ''}`)
+  }
 }
 
 
 const confirmDestination = async () => {
   if (!destinationOperation || !destinationSelectedFolder || selectedItems.length === 0 || destinationProcessing) return
 
-  const selectedMediaItems = media.filter((item) => selectedItems.includes(item.id))
-  let destinationLabel = destinationSelectedFolder.name || 'Selected folder'
-  // Folder destinations listed by Nemo come from MediaStore RELATIVE_PATH.
-  // Moves use MediaStore for every listed folder (no SAF copy/delete fallback).
-  const isSafDestination = Boolean(destinationSelectedFolder.isSaf)
-  const rawPath = String(destinationSelectedFolder.path || '').replace(/^\/+|\/+$/g, '')
-
-  // Move is MediaStore-only. SAF destinations are offered only for Copy.
-  if (destinationOperation === 'move' && isSafDestination) {
-    window.alert('Move requires a MediaStore folder destination. Please select a folder from Nemo’s gallery folder list.')
+  if (destinationSelectedFolder.androidProtected) {
+    window.alert('Android restricts writing to app-private system folders (Android/data and Android/obb).')
     return
   }
 
+  const selectedMediaItems = media.filter((item) => selectedItems.includes(item.id))
+  let destinationLabel = destinationSelectedFolder.displayPath || destinationSelectedFolder.name || 'Selected folder'
+  const isSafDestination = Boolean(destinationSelectedFolder.isSaf)
+  const rawPath = normalizeRelPath(destinationSelectedFolder.path || '')
+  const selectionKinds = {
+    hasImages: selectedMediaItems.some((item) => !isVideoMedia(item)),
+    hasVideos: selectedMediaItems.some((item) => isVideoMedia(item))
+  }
+  const canUseDirect = !isSafDestination && canUseDirectMediaStore(rawPath, selectionKinds)
+  const matchedSafGrant = !isSafDestination && !canUseDirect
+    ? findMatchingSafGrant(rawPath, destinationSafFolders)
+    : null
+
+  const compareTarget = isSafDestination
+    ? normalizeRelPath(destinationSelectedFolder.displayPath || '')
+    : rawPath
+
   const itemsToProcess = destinationOperation === 'move'
     ? selectedMediaItems.filter((item) =>
-        (item.path || '').replace(/^\/+|\/+$/g, '') !== rawPath
+        !compareTarget || normalizeRelPath(item.path) !== compareTarget
       )
     : selectedMediaItems
 
@@ -1069,84 +1633,119 @@ const confirmDestination = async () => {
     return
   }
 
+  const needsSafPrompt = !isSafDestination && !canUseDirect && !matchedSafGrant
   const operationName = destinationOperation === 'move' ? 'Move' : 'Copy'
   const confirmed = window.confirm(
     `${operationName} ${itemsToProcess.length} item(s) to ${destinationLabel}?\n\n` +
-    (destinationOperation === 'copy' && !isSafDestination
-      ? 'Android will open its folder picker so you can grant Nemo access to this destination. Choose the same folder to continue.\n\n'
-      : '') +
+    (needsSafPrompt
+      ? `Android requires folder access permission for "${rawPath}". The system folder picker will open so you can grant access to this folder.\n\n`
+      : !canUseDirect && destinationOperation === 'move'
+        ? 'This folder uses Storage Access Framework (verified copy followed by original removal).\n\n'
+        : '') +
     'Continue?'
   )
   if (!confirmed) return
 
+  mutationInProgressRef.current = true
   setDestinationProcessing(true)
   setDestinationProcessingMessage('Preparing operation…')
   try {
     let destinationForNative = destinationSelectedFolder.path
-    if (destinationOperation === 'copy') {
-        const validateSafGrant = async (uri) => {
-        try {
-          const check = await NemoGallery.validateDeviceFolder({ uri })
-          return Boolean(check?.valid)
-        } catch (validationError) {
-          console.warn('Could not validate saved SAF folder access:', validationError)
-          return false
+    const validateSafGrant = async (uri) => {
+      try {
+        const check = await NemoGallery.validateDeviceFolder({ uri })
+        return Boolean(check?.valid)
+      } catch (validationError) {
+        console.warn('Could not validate saved SAF folder access:', validationError)
+        return false
+      }
+    }
+
+    const pickAndSaveSafDestination = async (mapKey = null, existingMap = {}) => {
+      setDestinationProcessingMessage('Choose the destination folder and grant Nemo access…')
+      const picked = await NemoGallery.chooseDeviceFolder()
+      if (picked?.cancelled || !picked?.uri) return null
+      const validGrant = await validateSafGrant(picked.uri)
+      if (!validGrant) throw new Error('Android did not retain write access to the selected folder. Please select the folder again.')
+      destinationForNative = picked.uri
+      destinationLabel = picked.displayPath || picked.name || destinationLabel
+      const saved = {
+        uri: picked.uri,
+        name: picked.name || destinationLabel,
+        displayPath: picked.displayPath || '',
+        savedAt: Date.now()
+      }
+      if (mapKey) {
+        existingMap[mapKey] = saved
+        try { localStorage.setItem('nemo_saf_destination_map', JSON.stringify(existingMap)) } catch (storageError) { console.warn('Could not save SAF destination', storageError) }
+      }
+      setLastSafDestination({ uri: picked.uri, name: saved.name, displayPath: saved.displayPath })
+      try { localStorage.setItem('nemo_last_saf_destination', JSON.stringify({ uri: picked.uri, name: saved.name, displayPath: saved.displayPath })) } catch (storageError) { console.warn('Could not save recent SAF folder', storageError) }
+      return picked
+    }
+
+    if (canUseDirect) {
+      destinationForNative = rawPath
+    } else if (isSafDestination) {
+      const validGrant = await validateSafGrant(destinationForNative)
+      if (!validGrant) {
+        setDestinationProcessingMessage('Saved folder access expired. Please grant it again…')
+        const picked = await pickAndSaveSafDestination()
+        if (!picked) {
+          window.alert('Folder selection cancelled. No media was changed.')
+          return
         }
       }
-      const pickAndSaveSafDestination = async (mapKey = null, existingMap = {}) => {
-        setDestinationProcessingMessage('Choose the destination folder and grant Nemo access…')
-        const picked = await NemoGallery.chooseDeviceFolder()
-        if (picked?.cancelled || !picked?.uri) return null
-        const validGrant = await validateSafGrant(picked.uri)
-        if (!validGrant) throw new Error('Android did not retain write access to the selected folder. Please select the folder again.')
-        destinationForNative = picked.uri
-        destinationLabel = picked.name || destinationLabel
-        const saved = { uri: picked.uri, name: destinationLabel, savedAt: Date.now() }
-        if (mapKey) {
-          existingMap[mapKey] = saved
-          try { localStorage.setItem('nemo_saf_destination_map', JSON.stringify(existingMap)) } catch (storageError) { console.warn('Could not save SAF destination', storageError) }
-        }
-        setLastSafDestination({ uri: picked.uri, name: destinationLabel })
-        try { localStorage.setItem('nemo_last_saf_destination', JSON.stringify({ uri: picked.uri, name: destinationLabel })) } catch (storageError) { console.warn('Could not save recent SAF folder', storageError) }
-        return picked
-      }
-  
-      // SAF folder grants are used only by Copy. Move uses the selected MediaStore path directly.
-      if (isSafDestination) {
-        const validGrant = await validateSafGrant(destinationForNative)
-        if (!validGrant) {
-          setDestinationProcessingMessage('Saved folder access expired. Please grant it again…')
-          const picked = await pickAndSaveSafDestination()
-          if (!picked) {
-            window.alert('Folder selection cancelled. No media was changed.')
-            return
-          }
-        }
+    } else if (matchedSafGrant) {
+      const encoded = encodeSafDestination(matchedSafGrant.safUri, matchedSafGrant.subpath)
+      if (await validateSafGrant(encoded)) {
+        destinationForNative = encoded
+        setDestinationProcessingMessage(`Using granted folder access to ${destinationLabel}…`)
       } else {
-        // Copy destinations outside the supported MediaStore path use a persisted SAF grant.
-        let safMap = {}
-        try { safMap = JSON.parse(localStorage.getItem('nemo_saf_destination_map') || '{}') || {} } catch {}
-        const cachedDestination = safMap[rawPath]
-        if (cachedDestination?.uri && await validateSafGrant(cachedDestination.uri)) {
-          destinationForNative = cachedDestination.uri
-          destinationLabel = cachedDestination.name || destinationLabel
-          setDestinationProcessingMessage(`Using saved folder access to ${destinationLabel}…`)
-        } else {
-          if (cachedDestination) {
-            delete safMap[rawPath]
-            try { localStorage.setItem('nemo_saf_destination_map', JSON.stringify(safMap)) } catch {}
+        const picked = await pickAndSaveSafDestination(rawPath, {})
+        if (!picked) {
+          window.alert('Folder selection cancelled. No media was changed.')
+          return
+        }
+      }
+    } else {
+      let safMap = {}
+      try {
+        safMap = JSON.parse(localStorage.getItem('nemo_saf_destination_map') || '{}') || {}
+      } catch (storageError) {
+        console.warn('Could not read saved SAF destination map:', storageError)
+      }
+      const cachedDestination = safMap[rawPath]
+      if (cachedDestination?.uri && await validateSafGrant(cachedDestination.uri)) {
+        destinationForNative = cachedDestination.uri
+        destinationLabel = cachedDestination.displayPath || cachedDestination.name || destinationLabel
+        setDestinationProcessingMessage(`Using saved folder access to ${destinationLabel}…`)
+      } else {
+        if (cachedDestination) {
+          delete safMap[rawPath]
+          try {
+            localStorage.setItem('nemo_saf_destination_map', JSON.stringify(safMap))
+          } catch (storageError) {
+            console.warn('Could not update SAF destination map:', storageError)
           }
-          const picked = await pickAndSaveSafDestination(rawPath, safMap)
-          if (!picked) {
-            window.alert('Folder selection cancelled. No media was changed.')
-            return
-          }
+        }
+        const picked = await pickAndSaveSafDestination(rawPath, safMap)
+        if (!picked) {
+          window.alert('Folder selection cancelled. No media was changed.')
+          return
         }
       }
     }
-    setDestinationProcessingMessage(destinationOperation === 'move'
-      ? 'Moving files in place with MediaStore. Android may ask once to approve access…'
-      : 'Copying files to the selected folder…')
+
+    const usingSaf = String(destinationForNative).startsWith('saf:')
+    setDestinationProcessingMessage(
+      destinationOperation === 'move'
+        ? usingSaf
+          ? 'Copying & verifying files in destination, then requesting removal of originals…'
+          : 'Moving files in place with MediaStore. Android may ask once to approve access…'
+        : 'Copying files to the selected folder…'
+    )
+
     const uris = itemsToProcess.map((item) => item.uri)
     const result = destinationOperation === 'move'
       ? await NemoGallery.moveMedia({ uris, destination: destinationForNative })
@@ -1159,24 +1758,107 @@ const confirmDestination = async () => {
       return
     }
 
+    const resultItems = Array.isArray(result?.items) ? result.items : []
+    if (destinationOperation === 'move') {
+      const movedBySource = new Map(
+        resultItems
+          .filter((entry) => entry?.sourceUri)
+          .map((entry) => [entry.sourceUri, entry])
+      )
+
+      const idMappings = []
+      for (const entry of resultItems) {
+        if (entry?.sourceUri && entry?.uri && entry.sourceUri !== entry.uri) {
+          idMappings.push({
+            oldId: entry.sourceUri,
+            newId: entry.uri,
+            newName: entry.name
+          })
+        }
+        if (entry?.sourceUri) {
+          thumbnailCache.delete(entry.sourceUri)
+          thumbnailRequests.delete(entry.sourceUri)
+          androidMediaFileCache.delete(entry.sourceUri)
+          androidMediaFileRequests.delete(entry.sourceUri)
+        }
+      }
+
+      if (idMappings.length > 0) {
+        try {
+          await migrateMediaMetadataAndOcr(idMappings)
+        } catch (migrationError) {
+          console.warn('Could not migrate metadata/OCR records for moved items:', migrationError)
+        }
+        setOcrTextById((current) => {
+          const next = new Map(current)
+          let changed = false
+          for (const { oldId, newId } of idMappings) {
+            if (next.has(oldId)) {
+              next.set(newId, next.get(oldId))
+              next.delete(oldId)
+              changed = true
+            }
+            if (ocrRecordsRef.current.has(oldId)) {
+              const rec = ocrRecordsRef.current.get(oldId)
+              ocrRecordsRef.current.set(newId, { ...rec, id: newId })
+              ocrRecordsRef.current.delete(oldId)
+            }
+          }
+          return changed ? next : current
+        })
+      }
+
+      const previousFolder = selectedAndroidFolder
+      const remainingInCurrentFolder = previousFolder
+        ? media.some((item) =>
+            item.source === 'android' &&
+            normalizeRelPath(item.path) === normalizeRelPath(previousFolder) &&
+            !movedBySource.has(item.uri)
+          )
+        : true
+
+      setMedia((current) =>
+        current.map((item) => {
+          const moved = movedBySource.get(item.uri)
+          if (!moved) return item
+          return {
+            ...item,
+            id: moved.uri || item.id,
+            uri: moved.uri || item.uri,
+            name: moved.name || item.name,
+            path: normalizeRelPath(moved.path || destinationLabel)
+          }
+        })
+      )
+
+      if (previousFolder && !remainingInCurrentFolder) {
+        setSelectedAndroidFolder(null)
+        setShowFolderOverview(true)
+      }
+      await closeViewer()
+    }
+
     setDestinationPickerOpen(false)
     setDestinationOperation(null)
     setDestinationSelectedFolder(null)
+    setDestinationCurrentPath('')
+    setDestinationSafSession(null)
     exitSelectMode()
-
-    if (destinationOperation === 'move') {
-      await closeViewer()
-    }
     setCurrentFolder(null)
-    await testAndroidMedia()
 
-    window.alert(`${operationName} completed successfully.\n\n${itemsToProcess.length} item(s) ${destinationOperation === 'move' ? 'moved' : 'copied'} to ${destinationLabel}.`)
+    if (usingSaf && destinationOperation === 'move') {
+      await new Promise((resolve) => setTimeout(resolve, 350))
+    }
+    await testAndroidMedia({ force: true })
+
+    window.alert(`${operationName} completed successfully.\n\n${resultItems.length || itemsToProcess.length} item(s) ${destinationOperation === 'move' ? 'moved' : 'copied'} to ${destinationLabel}.`)
   } catch (error) {
     console.error(`Failed to ${destinationOperation} selected media:`, error)
     window.alert(
       `Could not ${destinationOperation} the selected media.\n\n${error.message || ''}`
     )
   } finally {
+    mutationInProgressRef.current = false
     setDestinationProcessing(false)
     setDestinationProcessingMessage('')
   }
@@ -1287,7 +1969,7 @@ const visibleAndroidFolders = (
   return a.name.localeCompare(b.name)
 })
 
-  const normalizedSearch = search.trim().toLowerCase()
+  const normalizedSearch = normalizeOcrText(search)
 
   const filteredDisplayedFolders = displayedFolders.filter((folder) => {
     const folderName = String(folder.name || '').toLowerCase()
@@ -1311,9 +1993,10 @@ const visibleAndroidFolders = (
 
   const filteredMedia = displayedFolderMedia
     .filter((item) => {
-      const matchesSearch = (item.name || '')
-        .toLowerCase()
-        .includes(normalizedSearch)
+      const matchesSearch = matchesMediaSearch(item, normalizedSearch, {
+        ocrSearchEnabled,
+        ocrTextById
+      })
       const matchesFilter =
         filter === 'all' || item.favorite
       const matchesAlbum =
@@ -1341,8 +2024,16 @@ const visibleAndroidFolders = (
       return 0
     })
 
+  const visualSearchGalleryImages = media.filter((item) =>
+    item.source === 'android' &&
+    typeof item.uri === 'string' &&
+    item.uri.startsWith('content://') &&
+    !isVideoMedia(item)
+  )
+
  const isFolderOverview =
   showFolderOverview &&
+  !normalizedSearch &&
   !currentFolder &&
   !scannedFolder &&
   selectedAlbum === null &&
@@ -1554,6 +2245,11 @@ if (selected === null || viewerClosing || filteredMedia.length === 0) return
 
   useEffect(() => {
 const handleKeyboard = (event) => {
+  if (event.key === 'Escape' && visualSearchDiagnosticsPageOpen) {
+    setVisualSearchDiagnosticsPageOpen(false)
+    return
+  }
+
   if (event.key === 'Escape' && destinationPickerOpen) {
     if (destinationSelectedFolder) {
       goBackDestinationFolder()
@@ -1561,6 +2257,11 @@ const handleKeyboard = (event) => {
       setDestinationPickerOpen(false)
       setDestinationOperation(null)
     }
+    return
+  }
+
+  if (event.key === 'Escape' && showSettings) {
+    setShowSettings(false)
     return
   }
 
@@ -1713,16 +2414,17 @@ const handleKeyboard = (event) => {
       }
 
       if (androidItems.length > 0) {
+        mutationInProgressRef.current = true
         const result = await NemoGallery.deleteMedia({
           uris: androidItems.map((item) => item.uri)
         })
 
         if (result?.cancelled || result?.success === false) {
-      window.alert(destinationOperation === 'move'
-        ? 'Move cancelled. Your original files were kept.'
-        : 'Copy cancelled. No operation was completed.')
-      return
-    }
+          window.alert('Deletion cancelled. No files were removed.')
+          return
+        }
+
+        await deleteMediaMetadata(androidItems.map((item) => item.id))
       }
 
       for (const item of localItems) {
@@ -1734,6 +2436,7 @@ const handleKeyboard = (event) => {
       }
 
       for (const item of selectedMediaItems) {
+        ocrRecordsRef.current.delete(item.id)
         thumbnailCache.delete(item.id)
         thumbnailRequests.delete(item.id)
         if (item.uri) {
@@ -1744,6 +2447,15 @@ const handleKeyboard = (event) => {
 
       const deletedIds = new Set(selectedMediaItems.map((item) => item.id))
 
+      setOcrTextById((current) => {
+        const next = new Map(current)
+        let changed = false
+        for (const id of deletedIds) {
+          if (next.delete(id)) changed = true
+        }
+        return changed ? next : current
+      })
+
       setMedia((currentMedia) =>
         currentMedia.filter((item) => !deletedIds.has(item.id))
       )
@@ -1752,11 +2464,14 @@ const handleKeyboard = (event) => {
     } catch (error) {
       console.error('Failed to delete selected items:', error)
       window.alert('Could not delete the selected files.')
+    } finally {
+      mutationInProgressRef.current = false
     }
   }
 
   const assignSelectedAlbum = async (albumId) => {
     const value = albumId === '' ? null : Number(albumId)
+    mutationInProgressRef.current = true
     try {
       for (const id of selectedItems) {
         const item = media.find((mediaItem) => mediaItem.id === id)
@@ -1775,6 +2490,8 @@ const handleKeyboard = (event) => {
       setSelectMode(false)
     } catch (error) {
       console.error('Failed to assign selected album:', error)
+    } finally {
+      mutationInProgressRef.current = false
     }
   }
 
@@ -1782,6 +2499,7 @@ const handleKeyboard = (event) => {
     const item = media[index]
     if (!item) return
     const value = albumId === '' ? null : Number(albumId)
+    mutationInProgressRef.current = true
     try {
       if (item.source !== 'android') {
         await updateMediaAlbum(item.id, value)
@@ -1795,6 +2513,8 @@ const handleKeyboard = (event) => {
       )
     } catch (error) {
       console.error('Failed to update album:', error)
+    } finally {
+      mutationInProgressRef.current = false
     }
   }
 
@@ -1830,6 +2550,7 @@ useEffect(() => {
     !item.uri
   ) {
     setAndroidImageUrl('')
+    activeAndroidImagePathRef.current = ''
     return
   }
 
@@ -1837,7 +2558,7 @@ useEffect(() => {
 
   setAndroidImageUrl('')
 
-getAndroidMediaFile(item)
+getAndroidMediaFile(item, activeAndroidImagePathRef.current)
     .then(async (result) => {
       console.log('Nemo Android image result:', result)
 
@@ -1849,6 +2570,7 @@ if (!cancelled && result?.path) {
   await decodeImageUrl(imageUrl)
 
   if (!cancelled) {
+    activeAndroidImagePathRef.current = result.path
     setAndroidImageUrl(imageUrl)
   }
       } else if (!cancelled) {
@@ -1901,32 +2623,6 @@ getAndroidMediaFile(item)
   }
 }, [selectedMedia?.id])
 
-useEffect(() => {
-  if (selected === null || !selectedMedia || filteredMedia.length === 0) {
-    return
-  }
-
-  preloadMediaImage(selectedMedia).catch((error) => {
-    console.warn('Could not pre-decode selected image:', error)
-  })
-
-  const nextItem = filteredMedia[
-    (selected + 1) % filteredMedia.length
-  ]
-
-  const previousItem = filteredMedia[
-    (selected - 1 + filteredMedia.length) % filteredMedia.length
-  ]
-
-  ;[nextItem, previousItem].forEach((item) => {
-    if (!item || isVideoMedia(item)) return
-
-    preloadMediaImage(item).catch((error) => {
-      console.warn('Could not preload nearby image:', error)
-    })
-  })
-}, [selected, selectedMedia?.id, filteredMedia.length])
-
   const goBackFromFolder = () => {
     if (!currentFolder) return false
 
@@ -1962,8 +2658,18 @@ useEffect(() => {
 
     const registerBackButton = async () => {
       backListener = await CapacitorApp.addListener('backButton', () => {
-                if (destinationPickerOpen) {
-          if (destinationSelectedFolder) {
+        if (visualSearchDiagnosticsPageOpen) {
+          setVisualSearchDiagnosticsPageOpen(false)
+          return
+        }
+
+        if (showSettings) {
+          setShowSettings(false)
+          return
+        }
+
+        if (destinationPickerOpen) {
+          if (destinationSafSession || destinationCurrentPath || destinationSelectedFolder) {
             goBackDestinationFolder()
           } else {
             setDestinationPickerOpen(false)
@@ -2026,18 +2732,31 @@ useEffect(() => {
     showFolderOverview,
     selectMode,
     destinationPickerOpen,
-    destinationSelectedFolder
+    destinationSelectedFolder,
+    destinationCurrentPath,
+    destinationSafSession,
+    visualSearchDiagnosticsPageOpen,
+    showSettings
   ])
 
-  const destinationMoveDisabled = !destinationSelectedFolder || (
+  const selectedMediaForDestination = selectedItems.length > 0
+    ? media.filter((item) => selectedItems.includes(item.id))
+    : []
+  const destinationSelectionKinds = {
+    hasImages: selectedMediaForDestination.some((item) => !isVideoMedia(item)),
+    hasVideos: selectedMediaForDestination.some((item) => isVideoMedia(item))
+  }
+  const destinationComparePath = destinationSelectedFolder?.isSaf
+    ? normalizeRelPath(destinationSelectedFolder.displayPath || '')
+    : normalizeRelPath(destinationSelectedFolder?.path || '')
+  const destinationMoveDisabled = !destinationSelectedFolder ||
+    Boolean(destinationSelectedFolder?.androidProtected) || (
     destinationOperation === 'move' &&
-    selectedItems.length > 0 &&
-    media
-      .filter((item) => selectedItems.includes(item.id))
-      .every((item) =>
-        (item.path || '').replace(/^\/+|\/+$/g, '') ===
-        String(destinationSelectedFolder?.path || '').replace(/^\/+|\/+$/g, '')
-      )
+    selectedMediaForDestination.length > 0 &&
+    Boolean(destinationComparePath) &&
+    selectedMediaForDestination.every((item) =>
+      normalizeRelPath(item.path) === destinationComparePath
+    )
   )
 
   return (
@@ -2212,8 +2931,25 @@ useEffect(() => {
         </div>
 
         {showSettings && (
-          <div className="nemo-settings-panel">
-            <div className="nemo-settings-heading">Gallery settings</div>
+          <div
+            className="nemo-settings-panel"
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="nemo-settings-title"
+          >
+            <header className="nemo-settings-page-header">
+              <button
+                type="button"
+                className="nemo-settings-back-button"
+                onClick={() => setShowSettings(false)}
+                aria-label="Back"
+              >
+                <svg viewBox="0 0 24 24" aria-hidden="true">
+                  <path d="M19 12H5M12 19l-7-7 7-7" />
+                </svg>
+              </button>
+              <h1 id="nemo-settings-title">Settings</h1>
+            </header>
 
             <label className="nemo-settings-option">
               <span>Sort by</span>
@@ -2296,6 +3032,110 @@ useEffect(() => {
             >
               Choose source folder
             </button>
+
+            <label className="nemo-settings-option">
+              <span>OCR text search</span>
+              <select
+                value={ocrSearchEnabled ? 'on' : 'off'}
+                onChange={(event) => setOcrSearchEnabled(event.target.value === 'on')}
+              >
+                <option value="on">Enabled</option>
+                <option value="off">Disabled</option>
+              </select>
+            </label>
+
+            <label className="nemo-settings-option">
+              <span>Background OCR indexing</span>
+              <select
+                value={ocrIndexingEnabled ? 'on' : 'off'}
+                onChange={(event) => setOcrIndexingEnabled(event.target.value === 'on')}
+              >
+                <option value="on">Enabled</option>
+                <option value="off">Disabled</option>
+              </select>
+            </label>
+
+            <button
+              type="button"
+              className="nemo-settings-action"
+              onClick={() => setBackgroundIndexingPaused((paused) => !paused)}
+              aria-pressed={backgroundIndexingPaused}
+            >
+              {backgroundIndexingPaused
+                ? 'Resume background indexing'
+                : 'Pause background indexing'}
+            </button>
+
+            <div className="nemo-settings-option" style={{ fontSize: 12, opacity: 0.8 }}>
+              <span>OCR status</span>
+              <span>
+                {`OCR ${ocrStatus.phase}: ${ocrStatus.indexedCount}/${ocrStatus.totalImages} indexed; ${ocrStatus.pendingCount} pending`}
+              </span>
+            </div>
+            {ocrStatus.error && (
+              <div className="nemo-settings-option" role="alert">
+                {ocrStatus.error}
+              </div>
+            )}
+
+            <section
+              className="nemo-settings-option"
+              aria-live="polite"
+              role="status"
+              style={{
+                display: 'block',
+                fontSize: 12,
+                lineHeight: 1.5,
+                opacity: 0.9
+              }}
+            >
+              <strong>TinyCLIP photo index</strong>
+              <div>
+                {androidImageAccess === 'none'
+                  ? 'Image permission is unavailable.'
+                  : `${visualIndexStatus.phase}: ${visualIndexStatus.indexedCount}/${visualIndexStatus.totalImages} photos indexed; ${visualIndexStatus.pendingCount} pending`}
+              </div>
+              <div>
+                Pending: {visualIndexStatus.pendingCount}
+                {' · '}Failed: {visualIndexStatus.failedCount}
+                {' · '}Inaccessible: {visualIndexStatus.inaccessibleCount}
+                {' · '}Unsupported: {visualIndexStatus.unsupportedCount}
+              </div>
+              {androidImageAccess === 'partial' && (
+                <div>
+                  Android photo access is limited to selected items; unlisted photos are not treated as deleted.
+                </div>
+              )}
+              {visualIndexStatus.error && (
+                <div role="alert">{visualIndexStatus.error}</div>
+              )}
+            </section>
+
+            <button
+              className="nemo-settings-action"
+              onClick={() => {
+                rescanOcrIndex()
+                setShowSettings(false)
+              }}
+            >
+              Re-index image text
+            </button>
+
+            {Capacitor.getPlatform() === 'android' && (
+              <section className="nemo-visual-search-diagnostics">
+                <div className="nemo-visual-search-diagnostics-title">
+                  TinyCLIP diagnostics
+                </div>
+                <button
+                  type="button"
+                  className="nemo-settings-action"
+                  onClick={openVisualSearchDiagnosticsPage}
+                  disabled={visualSearchDiagnosticsLoading}
+                >
+                  Inspect Model Loading
+                </button>
+              </section>
+            )}
           </div>
         )}
       </header>
@@ -2476,22 +3316,57 @@ useEffect(() => {
           </div>
         </div>
       )}
-      {destinationPickerOpen && (
+      {destinationPickerOpen && (() => {
+        const visibleChildFolders = destinationSafSession
+          ? destinationSafSession.subfolders
+          : getChildDestinationFolders(destinationFolderIndex, destinationCurrentPath)
+        const currentStorageSegments = destinationCurrentPath
+          ? destinationCurrentPath.split('/').filter(Boolean)
+          : []
+        const currentSafSegments = destinationSafSession?.subpath
+          ? destinationSafSession.subpath.split('/').filter(Boolean)
+          : []
+        const selectedIsDirectMediaStore = !destinationSelectedFolder?.isSaf &&
+          canUseDirectMediaStore(destinationSelectedFolder?.path || '', destinationSelectionKinds)
+        const selectedMatchedSaf = !destinationSelectedFolder?.isSaf &&
+          findMatchingSafGrant(destinationSelectedFolder?.path || '', destinationSafFolders)
+        const selectedRequiresSafPrompt = Boolean(
+          destinationSelectedFolder &&
+          !destinationSelectedFolder.isSaf &&
+          !destinationSelectedFolder.androidProtected &&
+          !selectedIsDirectMediaStore &&
+          !selectedMatchedSaf
+        )
+        const canCreateInCurrentView = Boolean(
+          destinationSafSession ||
+          (destinationCurrentPath && (
+            canUseDirectMediaStore(destinationCurrentPath, { hasImages: false, hasVideos: true }) ||
+            findMatchingSafGrant(destinationCurrentPath, destinationSafFolders)
+          ))
+        )
+
+        return (
         <div className="destination-picker-overlay">
           <div className="destination-picker destination-picker-gui">
             <div className="destination-picker-header">
               <button
                 className="destination-picker-back"
                 onClick={goBackDestinationFolder}
-                disabled={!destinationSelectedFolder}
-                aria-label="Clear selected folder"
+                disabled={!destinationSelectedFolder && !destinationCurrentPath && !destinationSafSession}
+                aria-label="Go up one folder"
               >
                 ←
               </button>
 
               <div className="destination-picker-title">
                 <h2>{destinationOperation === 'move' ? 'Move media' : 'Copy media'}</h2>
-                <span>Choose a destination folder</span>
+                <span>
+                  {destinationSafSession
+                    ? `Granted folder: ${destinationSafSession.displayPath || destinationSafSession.rootName}`
+                    : destinationCurrentPath
+                      ? destinationCurrentPath
+                      : 'Browse storage or pick any permitted folder'}
+                </span>
               </div>
 
               <button
@@ -2500,6 +3375,8 @@ useEffect(() => {
                   setDestinationPickerOpen(false)
                   setDestinationOperation(null)
                   setDestinationSelectedFolder(null)
+                  setDestinationCurrentPath('')
+                  setDestinationSafSession(null)
                 }}
                 aria-label="Close folder picker"
               >
@@ -2507,72 +3384,211 @@ useEffect(() => {
               </button>
             </div>
 
-            <div className="destination-picker-list destination-folder-grid">
-              {destinationOperation === 'copy' && <>
-              <button
-                type="button"
-                className="destination-folder-card destination-browse-device"
-                onClick={async () => {
-                  try {
-                    const picked = await NemoGallery.chooseDeviceFolder()
-                    if (picked?.cancelled || !picked?.uri) return
-                    const safDestination = {
-                      uri: picked.uri,
-                      name: picked.name || 'Selected device folder'
-                    }
-                    setLastSafDestination(safDestination)
-                    try { localStorage.setItem('nemo_last_saf_destination', JSON.stringify(safDestination)) } catch {}
-                    setDestinationSelectedFolder({
-                      path: picked.uri,
-                      name: safDestination.name,
-                      parentLabel: 'Device storage',
-                      items: [],
-                      isSaf: true
-                    })
-                  } catch (error) {
-                    console.error('Could not choose device folder:', error)
-                    window.alert(`Could not open device folder picker.\n\n${error.message || ''}`)
-                  }
-                }}
-              >
-                <span className="destination-folder-preview"><span className="destination-folder-emoji">📂</span></span>
-                <span className="destination-folder-card-name">Choose other folder…</span>
-                <span className="destination-folder-card-parent">Open Android folder picker</span>
-              </button>
-              {lastSafDestination?.uri && (
+            <div className="destination-picker-toolbar">
+              <div className="destination-picker-breadcrumb" role="navigation" aria-label="Folder path">
                 <button
                   type="button"
-                  className={`destination-folder-card destination-browse-device ${destinationSelectedFolder?.path === lastSafDestination.uri ? 'selected' : ''}`}
-                  onClick={() => setDestinationSelectedFolder({
-                    path: lastSafDestination.uri,
-                    name: lastSafDestination.name || 'Recent device folder',
-                    parentLabel: 'Previously granted folder access',
-                    items: [],
-                    isSaf: true
-                  })}
+                  className={!destinationCurrentPath && !destinationSafSession ? 'active' : ''}
+                  onClick={() => {
+                    setDestinationSafSession(null)
+                    setDestinationCurrentPath('')
+                    setDestinationSelectedFolder(null)
+                  }}
                 >
-                  <span className="destination-folder-preview"><span className="destination-folder-emoji">🗂️</span></span>
-                  <span className="destination-folder-card-name">Use recent: {lastSafDestination.name}</span>
-                  <span className="destination-folder-card-parent">Previously granted — no picker needed</span>
+                  Storage
                 </button>
-              )}
-              </>}
-              {destinationFolders.length === 0 ? (
-                <div className="destination-picker-empty">No folders found in the gallery.</div>
-              ) : (
-                destinationFolders.map((folder) => {
-                  const isSelected = destinationSelectedFolder?.path === folder.path
-                  const isSameFolderForAll = selectedItems.length > 0 &&
-                    media.filter((item) => selectedItems.includes(item.id)).every((item) =>
-                      (item.path || '').replace(/^\/+|\/+$/g, '') ===
-                      String(folder.path || '').replace(/^\/+|\/+$/g, '')
+                {destinationSafSession ? (
+                  <>
+                    <span className="destination-breadcrumb-separator">›</span>
+                    <button
+                      type="button"
+                      className={currentSafSegments.length === 0 ? 'active' : ''}
+                      onClick={() => enterSafFolder({
+                        uri: destinationSafSession.safUri,
+                        name: destinationSafSession.rootName,
+                        displayPath: destinationSafSession.displayPath
+                      }, '')}
+                    >
+                      {destinationSafSession.rootName}
+                    </button>
+                    {currentSafSegments.map((seg, idx) => {
+                      const sub = currentSafSegments.slice(0, idx + 1).join('/')
+                      return (
+                        <span key={sub} style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
+                          <span className="destination-breadcrumb-separator">›</span>
+                          <button
+                            type="button"
+                            className={idx === currentSafSegments.length - 1 ? 'active' : ''}
+                            onClick={() => enterSafFolder({
+                              uri: destinationSafSession.safUri,
+                              name: destinationSafSession.rootName,
+                              displayPath: destinationSafSession.displayPath
+                            }, sub)}
+                          >
+                            {seg}
+                          </button>
+                        </span>
+                      )
+                    })}
+                  </>
+                ) : (
+                  currentStorageSegments.map((seg, idx) => {
+                    const segPath = currentStorageSegments.slice(0, idx + 1).join('/')
+                    return (
+                      <span key={segPath} style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
+                        <span className="destination-breadcrumb-separator">›</span>
+                        <button
+                          type="button"
+                          className={idx === currentStorageSegments.length - 1 ? 'active' : ''}
+                          onClick={() => enterStorageFolder({ path: segPath, name: seg })}
+                        >
+                          {seg}
+                        </button>
+                      </span>
                     )
+                  })
+                )}
+              </div>
+
+              <button
+                type="button"
+                className="destination-new-folder-btn"
+                onClick={handleCreateDestinationFolder}
+                disabled={!canCreateInCurrentView || destinationFoldersLoading}
+                title={canCreateInCurrentView ? 'Create subfolder here' : 'Open a folder first to create a subfolder'}
+              >
+                + New folder
+              </button>
+            </div>
+
+            <div className="destination-picker-list destination-folder-grid">
+              {!destinationSafSession && !destinationCurrentPath && (
+                <>
+                  <button
+                    type="button"
+                    className="destination-folder-card destination-browse-device"
+                    onClick={async () => {
+                      try {
+                        const picked = await NemoGallery.chooseDeviceFolder()
+                        if (picked?.cancelled || !picked?.uri) return
+                        const safDestination = {
+                          uri: picked.uri,
+                          name: picked.name || 'Selected device folder',
+                          displayPath: picked.displayPath || ''
+                        }
+                        setLastSafDestination(safDestination)
+                        try {
+                          localStorage.setItem('nemo_last_saf_destination', JSON.stringify(safDestination))
+                        } catch (storageError) {
+                          console.warn('Could not save recent SAF folder:', storageError)
+                        }
+                        const { folderIndex, safFolders } = await loadDestinationStorageState()
+                        setDestinationFolderIndex(folderIndex)
+                        setDestinationSafFolders(safFolders)
+                        await enterSafFolder(safDestination, '')
+                      } catch (error) {
+                        console.error('Could not choose device folder:', error)
+                        window.alert(`Could not open device folder picker.\n\n${error.message || ''}`)
+                      }
+                    }}
+                  >
+                    <span className="destination-folder-preview"><span className="destination-folder-emoji">📂</span></span>
+                    <span className="destination-folder-card-name">Choose device folder…</span>
+                    <span className="destination-folder-card-parent">Grant access to any permitted folder</span>
+                  </button>
+
+                  {destinationSafFolders.map((saf) => {
+                    const isSelected = destinationSelectedFolder?.isSaf && destinationSelectedFolder?.safUri === saf.uri && !destinationSelectedFolder?.subpath
+                    return (
+                      <button
+                        key={saf.uri}
+                        type="button"
+                        className={`destination-folder-card destination-browse-device ${isSelected ? 'selected' : ''}`}
+                        onClick={() => enterSafFolder(saf, '')}
+                      >
+                        <span className="destination-folder-preview"><span className="destination-folder-emoji">🗂️</span></span>
+                        <span className="destination-folder-card-name">{saf.name}</span>
+                        <span className="destination-folder-card-parent">{saf.displayPath || 'Granted folder'}</span>
+                        <span className="destination-folder-badge badge-saf">Granted (SAF)</span>
+                        {isSelected && <span className="destination-folder-selected-mark">✓</span>}
+                      </button>
+                    )
+                  })}
+                </>
+              )}
+
+              {destinationFoldersLoading ? (
+                <div className="destination-picker-empty">Loading folders…</div>
+              ) : destinationSafSession ? (
+                visibleChildFolders.length === 0 ? (
+                  <div className="destination-picker-empty">
+                    No subfolders here. You can move/copy into “{destinationSafSession.subpath || destinationSafSession.rootName}” or create a new subfolder.
+                  </div>
+                ) : (
+                  visibleChildFolders.map((sub) => (
+                    <button
+                      key={sub.subpath}
+                      type="button"
+                      className={`destination-folder-card ${!sub.canWrite ? 'restricted' : ''}`}
+                      onClick={() => {
+                        if (!sub.canWrite) {
+                          window.alert('Android does not allow writing to this subfolder.')
+                          return
+                        }
+                        enterSafFolder(
+                          {
+                            uri: destinationSafSession.safUri,
+                            name: destinationSafSession.rootName,
+                            displayPath: destinationSafSession.displayPath
+                          },
+                          sub.subpath
+                        )
+                      }}
+                    >
+                      <span className="destination-folder-preview"><span className="destination-folder-emoji">📁</span></span>
+                      <span className="destination-folder-card-name">{sub.name}</span>
+                      <span className={`destination-folder-badge ${sub.canWrite ? 'badge-saf' : 'badge-restricted'}`}>
+                        {sub.canWrite ? 'Writable (SAF)' : 'Read-only'}
+                      </span>
+                    </button>
+                  ))
+                )
+              ) : visibleChildFolders.length === 0 ? (
+                <div className="destination-picker-empty">
+                  {destinationCurrentPath
+                    ? `No subfolders inside ${destinationCurrentPath}. Use the button below to select this folder or tap + New folder.`
+                    : 'No folders found.'}
+                </div>
+              ) : (
+                visibleChildFolders.map((folder) => {
+                  const isSelected = !destinationSelectedFolder?.isSaf && destinationSelectedFolder?.path === folder.path
+                  const isSameFolderForAll = selectedMediaForDestination.length > 0 &&
+                    selectedMediaForDestination.every((item) =>
+                      normalizeRelPath(item.path) === folder.path
+                    )
+                  const directOk = canUseDirectMediaStore(folder.path, destinationSelectionKinds)
+                  const matchedGrant = findMatchingSafGrant(folder.path, destinationSafFolders)
+                  const badgeClass = folder.androidProtected
+                    ? 'badge-restricted'
+                    : directOk
+                      ? 'badge-mediastore'
+                      : matchedGrant
+                        ? 'badge-saf'
+                        : 'badge-needs-access'
+                  const badgeLabel = folder.androidProtected
+                    ? 'Restricted by Android'
+                    : directOk
+                      ? 'MediaStore (fast)'
+                      : matchedGrant
+                        ? 'Granted (SAF)'
+                        : 'Needs folder access'
 
                   return (
                     <button
                       key={folder.path}
-                      className={`destination-folder-card ${isSelected ? 'selected' : ''}`}
-                      onClick={() => navigateDestinationFolder(folder)}
+                      type="button"
+                      className={`destination-folder-card ${isSelected ? 'selected' : ''} ${folder.androidProtected ? 'restricted' : ''}`}
+                      onClick={() => enterStorageFolder(folder)}
                       aria-pressed={isSelected}
                     >
                       <span className="destination-folder-preview">
@@ -2584,9 +3600,7 @@ useEffect(() => {
                         <span className="destination-folder-count">{folder.items?.length || 0}</span>
                       </span>
                       <span className="destination-folder-card-name">{folder.name}</span>
-                      {folder.parentLabel && (
-                        <span className="destination-folder-card-parent">{folder.parentLabel}</span>
-                      )}
+                      <span className={`destination-folder-badge ${badgeClass}`}>{badgeLabel}</span>
                       {isSameFolderForAll && destinationOperation === 'move' && (
                         <span className="destination-same-folder-note">Current folder</span>
                       )}
@@ -2600,20 +3614,31 @@ useEffect(() => {
             <div className="destination-picker-footer">
               <div className="destination-selected-folder-label">
                 {destinationSelectedFolder
-                  ? `Selected: ${destinationSelectedFolder.name}`
-                  : 'Select a folder to continue'}
+                  ? destinationSelectedFolder.androidProtected
+                    ? `${destinationSelectedFolder.path} — Android restricts access to app-private directories`
+                    : `Selected: ${destinationSelectedFolder.displayPath || destinationSelectedFolder.path}`
+                  : 'Select or browse to a folder'}
               </div>
               <button
                 className={`destination-confirm-button ${destinationOperation === 'move' ? 'move-action' : 'copy-action'}`}
                 onClick={confirmDestination}
                 disabled={destinationMoveDisabled || destinationProcessing}
               >
-                {destinationProcessing ? 'Processing…' : destinationOperation === 'move' ? 'Move here' : 'Copy here'}
+                {destinationProcessing
+                  ? 'Processing…'
+                  : destinationSelectedFolder?.androidProtected
+                    ? 'Folder restricted by Android'
+                    : selectedRequiresSafPrompt
+                      ? `Grant access & ${destinationOperation === 'move' ? 'Move' : 'Copy'} here`
+                      : destinationOperation === 'move'
+                        ? 'Move here'
+                        : 'Copy here'}
               </button>
             </div>
           </div>
         </div>
-      )}
+        )
+      })()}
       {destinationProcessing && (
         <div className="destination-processing-overlay" role="status" aria-live="polite" style={{ position: 'fixed', inset: 0, zIndex: 9999, display: 'flex', alignItems: 'center', justifyContent: 'center', background: 'rgba(0,0,0,0.42)', padding: 24 }}>
           <div style={{ background: 'var(--surface, #fff)', color: 'var(--text, #222)', borderRadius: 16, padding: 24, maxWidth: 340, width: '100%', textAlign: 'center', boxShadow: '0 8px 32px rgba(0,0,0,0.2)' }}>
@@ -2749,7 +3774,9 @@ useEffect(() => {
         ? 'Nemo could not access your device media. Please check media permissions and try again.'
         : media.length === 0
           ? 'Add some images or videos to start building your gallery.'
-          : 'Try searching for a different filename.'}
+          : ocrSearchEnabled
+            ? 'Try searching for a different filename or text inside an image.'
+            : 'Try searching for a different filename.'}
     </p>
   </div>
 ) : (
@@ -3333,6 +4360,377 @@ onTouchCancel={() => {
     </div>
   </div>
 )}
+      {visualSearchDiagnosticsPageOpen && (
+        <main className="nemo-visual-search-page">
+          <header className="nemo-visual-search-page-header">
+            <button
+              type="button"
+              className="nemo-visual-search-back-button"
+              onClick={() => setVisualSearchDiagnosticsPageOpen(false)}
+              aria-label="Back to Settings"
+            >
+              <svg viewBox="0 0 24 24" aria-hidden="true">
+                <path d="M19 12H5M12 19l-7-7 7-7" />
+              </svg>
+            </button>
+            <h1>TinyCLIP Diagnostics</h1>
+          </header>
+
+          <div className="nemo-visual-search-page-content" aria-live="polite">
+            {visualSearchDiagnosticsLoading && (
+              <div role="status">Inspecting model loading…</div>
+            )}
+
+            {visualSearchDiagnosticsError && (
+              <div className="nemo-visual-search-page-error" role="alert">
+                {visualSearchDiagnosticsError}
+              </div>
+            )}
+
+            {visualSearchDiagnostics && (
+              <div className="nemo-visual-search-model-list">
+                {[
+                  { key: 'imageEncoder', label: 'Image Encoder' },
+                  { key: 'textEncoder', label: 'Text Encoder' }
+                ].map(({ key, label }) => {
+                  const model = visualSearchDiagnostics[key]
+                  const inputs = Array.isArray(model?.inputs) ? model.inputs : []
+                  const outputs = Array.isArray(model?.outputs) ? model.outputs : []
+                  const inputCount = Number.isInteger(model?.inputTensorCount)
+                    ? model.inputTensorCount
+                    : null
+                  const outputCount = Number.isInteger(model?.outputTensorCount)
+                    ? model.outputTensorCount
+                    : null
+
+                  return (
+                    <section className="nemo-visual-search-model-card" key={key}>
+                      <h2>{label}</h2>
+                      <div className="nemo-visual-search-model-status">
+                        Loading status: {
+                          model?.loaded === true
+                            ? 'Loaded'
+                            : model?.loaded === false
+                              ? 'Not loaded'
+                              : 'Unavailable'
+                        }
+                      </div>
+                      <div>
+                        Tensor count: {
+                          inputCount !== null && outputCount !== null
+                            ? `${inputCount + outputCount} total (${inputCount} input, ${outputCount} output)`
+                            : 'Unavailable'
+                        }
+                      </div>
+
+                      {model?.error && (
+                        <div className="nemo-visual-search-page-error" role="alert">
+                          Load error: {model.error}
+                        </div>
+                      )}
+                      {model?.runtimeError && (
+                        <div className="nemo-visual-search-page-error" role="alert">
+                          Runtime error: {model.runtimeError}
+                        </div>
+                      )}
+
+                      {[
+                        { label: 'Inputs', tensors: inputs },
+                        { label: 'Outputs', tensors: outputs }
+                      ].map(({ label: tensorLabel, tensors }) => (
+                        <div className="nemo-visual-search-tensor-group" key={tensorLabel}>
+                          <h3>{tensorLabel}</h3>
+                          {tensors.map((tensor, index) => (
+                            <div className="nemo-visual-search-tensor-row" key={`${tensorLabel}-${index}`}>
+                              <strong>{tensor.name || `Tensor ${index + 1}`}</strong>
+                              <span>
+                                Shape: {Array.isArray(tensor.shape) ? tensor.shape.join(' × ') : 'Unavailable'}
+                              </span>
+                              <span>Data type: {tensor.dataType || 'Unavailable'}</span>
+                            </div>
+                          ))}
+                        </div>
+                      ))}
+                    </section>
+                  )
+                })}
+              </div>
+            )}
+
+            <section className="nemo-visual-search-model-card">
+              <h2>Image Encoder Test</h2>
+              <p>
+                Select one image already loaded from the Android gallery.
+              </p>
+              <label className="nemo-visual-search-query-label" htmlFor="tinyclip-image-uri">
+                Gallery image
+              </label>
+              <select
+                id="tinyclip-image-uri"
+                className="nemo-visual-search-query-input"
+                value={visualSearchImageUri}
+                onChange={(event) => {
+                  setVisualSearchImageUri(event.target.value)
+                  setVisualSearchImageResult(null)
+                  setVisualSearchImageError('')
+                }}
+              >
+                <option value="">Select an image</option>
+                {visualSearchGalleryImages.map((item) => (
+                  <option value={item.uri} key={item.uri}>
+                    {item.name || 'Untitled image'}
+                  </option>
+                ))}
+              </select>
+              {visualSearchGalleryImages.length === 0 && (
+                <span>No Android gallery images are currently loaded.</span>
+              )}
+              <button
+                type="button"
+                className="nemo-visual-search-tokenizer-test-button"
+                onClick={runVisualSearchImageEncoding}
+                disabled={visualSearchImageLoading || !visualSearchImageUri}
+              >
+                {visualSearchImageLoading ? 'Preprocessing and encoding…' : 'Run Image Encoder Test'}
+              </button>
+
+              {visualSearchImageError && (
+                <div className="nemo-visual-search-page-error" role="alert">
+                  {visualSearchImageError}
+                </div>
+              )}
+
+              {visualSearchImageResult && (
+                <div className="nemo-visual-search-tokenizer-results">
+                  <strong>
+                    Image preprocessing: {
+                      visualSearchImageResult.preprocessingSucceeded ? 'PASS' : 'FAIL'
+                    }
+                  </strong>
+                  <strong>
+                    Image inference: {
+                      visualSearchImageResult.inferenceSucceeded ? 'PASS' : 'FAIL'
+                    }
+                  </strong>
+                  <span>
+                    Input dimensions: {
+                      Array.isArray(visualSearchImageResult.inputDimensions)
+                        && visualSearchImageResult.inputDimensions.length
+                        ? visualSearchImageResult.inputDimensions.join(' × ')
+                        : 'Unavailable'
+                    }
+                  </span>
+                  <span>
+                    Output dimensions: {
+                      Array.isArray(visualSearchImageResult.outputDimensions)
+                        && visualSearchImageResult.outputDimensions.length
+                        ? visualSearchImageResult.outputDimensions.join(' × ')
+                        : 'Unavailable'
+                    }
+                  </span>
+                  <span>
+                    Raw embedding norm: {
+                      Number.isFinite(visualSearchImageResult.rawEmbeddingNorm)
+                        ? visualSearchImageResult.rawEmbeddingNorm
+                        : 'Unavailable'
+                    }
+                  </span>
+                  <span>
+                    Normalized embedding norm: {
+                      Number.isFinite(visualSearchImageResult.normalizedEmbeddingNorm)
+                        ? visualSearchImageResult.normalizedEmbeddingNorm
+                        : 'Unavailable'
+                    }
+                  </span>
+                  <span>
+                    All 512 values finite: {
+                      visualSearchImageResult.allValuesFinite ? 'Yes' : 'No'
+                    }
+                  </span>
+                  {Array.isArray(visualSearchImageResult.embedding) && (
+                    <span>
+                      Normalized embedding returned: {visualSearchImageResult.embedding.length} values
+                    </span>
+                  )}
+                  <span>
+                    Preprocessing parity: {
+                      visualSearchImageResult.preprocessingParityAvailable
+                        ? visualSearchImageResult.preprocessingParityResult
+                        : 'Unavailable'
+                    }
+                  </span>
+                  {!visualSearchImageResult.preprocessingParityAvailable
+                    && visualSearchImageResult.preprocessingParityReason && (
+                      <span>{visualSearchImageResult.preprocessingParityReason}</span>
+                    )}
+                  {visualSearchImageResult.preprocessingError && (
+                    <div className="nemo-visual-search-page-error" role="alert">
+                      Preprocessing error: {visualSearchImageResult.preprocessingError}
+                    </div>
+                  )}
+                  {visualSearchImageResult.inferenceError && (
+                    <div className="nemo-visual-search-page-error" role="alert">
+                      Inference error: {visualSearchImageResult.inferenceError}
+                    </div>
+                  )}
+                </div>
+              )}
+            </section>
+
+            <section className="nemo-visual-search-model-card">
+              <h2>Text Encoder Test</h2>
+              <p>
+                Tokenizes a query locally and runs the existing TinyCLIP text encoder.
+              </p>
+              <label className="nemo-visual-search-query-label" htmlFor="tinyclip-text-query">
+                Text query
+              </label>
+              <input
+                id="tinyclip-text-query"
+                className="nemo-visual-search-query-input"
+                type="text"
+                value={visualSearchQuery}
+                onChange={(event) => setVisualSearchQuery(event.target.value)}
+                placeholder="Describe an image"
+                autoComplete="off"
+              />
+              <button
+                type="button"
+                className="nemo-visual-search-tokenizer-test-button"
+                onClick={runVisualSearchTextEncoding}
+                disabled={visualSearchInferenceLoading || !visualSearchQuery.trim()}
+              >
+                {visualSearchInferenceLoading ? 'Encoding text…' : 'Run Text Encoder Test'}
+              </button>
+
+              {visualSearchInferenceError && (
+                <div className="nemo-visual-search-page-error" role="alert">
+                  {visualSearchInferenceError}
+                </div>
+              )}
+
+              {visualSearchInferenceResult && (
+                <div className="nemo-visual-search-tokenizer-results">
+                  <strong>
+                    Tokenization: {
+                      visualSearchInferenceResult.tokenizationSucceeded ? 'PASS' : 'FAIL'
+                    }
+                  </strong>
+                  <strong>
+                    Inference: {
+                      visualSearchInferenceResult.inferenceSucceeded ? 'PASS' : 'FAIL'
+                    }
+                  </strong>
+                  <span>
+                    Output dimensions: {
+                      Array.isArray(visualSearchInferenceResult.outputDimensions)
+                        && visualSearchInferenceResult.outputDimensions.length
+                        ? visualSearchInferenceResult.outputDimensions.join(' × ')
+                        : 'Unavailable'
+                    }
+                  </span>
+                  <span>
+                    Raw embedding norm: {
+                      Number.isFinite(visualSearchInferenceResult.rawEmbeddingNorm)
+                        ? visualSearchInferenceResult.rawEmbeddingNorm
+                        : 'Unavailable'
+                    }
+                  </span>
+                  <span>
+                    Normalized embedding norm: {
+                      Number.isFinite(visualSearchInferenceResult.normalizedEmbeddingNorm)
+                        ? visualSearchInferenceResult.normalizedEmbeddingNorm
+                        : 'Unavailable'
+                    }
+                  </span>
+                  <span>
+                    All 512 values finite: {
+                      visualSearchInferenceResult.allValuesFinite ? 'Yes' : 'No'
+                    }
+                  </span>
+                  {Array.isArray(visualSearchInferenceResult.embedding) && (
+                    <span>
+                      Normalized embedding returned: {visualSearchInferenceResult.embedding.length} values
+                    </span>
+                  )}
+                  {visualSearchInferenceResult.tokenizerSha256 && (
+                    <span className="nemo-visual-search-tokenizer-hash">
+                      Tokenizer SHA-256: {visualSearchInferenceResult.tokenizerSha256}
+                    </span>
+                  )}
+                  {visualSearchInferenceResult.tokenizationError && (
+                    <div className="nemo-visual-search-page-error" role="alert">
+                      Tokenization error: {visualSearchInferenceResult.tokenizationError}
+                    </div>
+                  )}
+                  {visualSearchInferenceResult.inferenceError && (
+                    <div className="nemo-visual-search-page-error" role="alert">
+                      Inference error: {visualSearchInferenceResult.inferenceError}
+                    </div>
+                  )}
+                </div>
+              )}
+            </section>
+
+            <section className="nemo-visual-search-model-card">
+              <h2>Tokenizer parity test</h2>
+              <p>
+                Compares local TinyCLIP tokenization with pinned Python reference fixtures.
+              </p>
+              <button
+                type="button"
+                className="nemo-visual-search-tokenizer-test-button"
+                onClick={runVisualSearchTokenizerDiagnostics}
+                disabled={visualSearchTokenizerLoading}
+              >
+                {visualSearchTokenizerLoading ? 'Testing tokenizer…' : 'Run Tokenizer Test'}
+              </button>
+
+              {visualSearchTokenizerError && (
+                <div className="nemo-visual-search-page-error" role="alert">
+                  {visualSearchTokenizerError}
+                </div>
+              )}
+
+              {visualSearchTokenizerResult && (
+                <div className="nemo-visual-search-tokenizer-results">
+                  <strong>
+                    Result: {visualSearchTokenizerResult.passed ? 'PASS' : 'FAIL'}
+                  </strong>
+                  <span>
+                    Cases: {visualSearchTokenizerResult.caseCount}
+                    {' · '}Length: {visualSearchTokenizerResult.sequenceLength}
+                  </span>
+                  <span>Revision: {visualSearchTokenizerResult.modelRevision}</span>
+                  <span className="nemo-visual-search-tokenizer-hash">
+                    Tokenizer SHA-256: {visualSearchTokenizerResult.tokenizerSha256}
+                  </span>
+                  {Array.isArray(visualSearchTokenizerResult.cases) &&
+                    visualSearchTokenizerResult.cases.map((testCase, index) => (
+                      <div className="nemo-visual-search-tokenizer-case" key={index}>
+                        <strong>{testCase.passed ? 'PASS' : 'FAIL'}</strong>
+                        <span>{testCase.text}</span>
+                        <span>
+                          {testCase.activeLength}/{testCase.sequenceLength} active tokens;
+                          {' '}{testCase.mismatchCount} mismatches
+                        </span>
+                        {testCase.firstMismatch && (
+                          <span>
+                            First mismatch at {testCase.firstMismatch.index}: expected{' '}
+                            {testCase.firstMismatch.expectedId}/
+                            {testCase.firstMismatch.expectedMask}, got{' '}
+                            {testCase.firstMismatch.actualId}/
+                            {testCase.firstMismatch.actualMask}
+                          </span>
+                        )}
+                      </div>
+                    ))}
+                </div>
+              )}
+            </section>
+          </div>
+        </main>
+      )}
     </div>
   )
 }
